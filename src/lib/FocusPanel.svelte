@@ -74,6 +74,15 @@
     }
     return null;
   });
+  // Last-turn colour: the gauge scale, full red at $1.50 (about the 97th percentile
+  // of billed turns in the history cache; median $0.28, p90 $0.99).
+  const LAST_TURN_MAX = 1.5;
+  let lastColor = $derived.by(() => {
+    void $themeTick;
+    const fg = spendOverride();
+    if (fg) return fg;
+    return lastTurn == null ? "var(--muted)" : gaugeColor(Math.min(1, Math.max(0, lastTurn / LAST_TURN_MAX)));
+  });
   let spendColor = $derived.by(() => {
     void $themeTick;
     return spendFor(session.pct);
@@ -200,7 +209,7 @@
           >
         {/if}
         {#if !hov && !dialHov && lastTurn != null}
-          <span class="last">{t("main.lastTurn")} <span style:color={spendColor}>${lastTurn.toFixed(2)}</span></span>
+          <span class="last">{t("main.lastTurn")} <span style:color={lastColor}>${lastTurn.toFixed(2)}</span></span>
         {/if}
       </div>
       {#if limits}

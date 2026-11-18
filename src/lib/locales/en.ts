@@ -122,6 +122,8 @@ export const en = {
   "settings.dimAfter": "Fully dimmed after",
   "settings.budget": "Gauge budget (k tokens)",
   "settings.budgetHint": "The context each gauge treats as full, for every session and tool.",
+  "settings.lastTurnMax": "Last-turn red ($)",
+  "settings.lastTurnMaxHint": "The cost of one turn at which the \"Last:\" amount reaches full red.",
   // Hover tips (native title=) for every control. Missing translations fall back to
   // English, so these ship immediately in all languages; the locale gate treats a
   // missing key as a soft warning, not a failure.

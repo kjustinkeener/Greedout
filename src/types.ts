@@ -218,6 +218,7 @@ export interface SearchHit {
 export interface Config {
   poll_seconds: number; // refresh interval
   target_tokens: number; // fallback gauge budget when the model is unknown
+  last_turn_max: number; // turn cost (USD) at which the "Last:" amount is full red
   follow_focus: boolean; // pin the session open in the Claude app to the top
   gauge_per_harness: boolean; // one large gauge per harness vs one total
   show_in_tray: boolean;

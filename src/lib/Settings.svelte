@@ -138,6 +138,7 @@
   const DEFAULTS: Omit<Config, "ui_scale" | "font_sets"> = {
     poll_seconds: 0.5,
     target_tokens: 200_000,
+    last_turn_max: 1.5,
     follow_focus: true,
     gauge_per_harness: false,
     show_in_tray: true,
@@ -251,6 +252,7 @@
     const clean: Config = {
       poll_seconds: Math.max(0.1, cfg.poll_seconds),
       target_tokens: Math.max(1000, Math.round(cfg.target_tokens)),
+      last_turn_max: Math.max(0.01, cfg.last_turn_max),
       follow_focus: cfg.follow_focus,
       gauge_per_harness: cfg.gauge_per_harness,
       show_in_tray: cfg.show_in_tray,
@@ -283,6 +285,7 @@
     await invoke("set_config", { config: clean });
     previewOpacity(clean.opacity); // keep the applied value on the main window
     void emit("dim-hours", clean.dim_hours); // live-apply on the main window
+    void emit("last-turn-max", clean.last_turn_max); // live-recolor the "Last:" amount
     void emit("show-statusbar", clean.show_statusbar); // live-toggle the status bar
     void emit("show-prompt", clean.show_prompt); // live-toggle prompt text in the main window
     void emit("clickable-titles", clean.clickable_titles); // live-toggle clickable titles
@@ -475,6 +478,15 @@
       </span>
     </label>
     <div class="hint">{t("settings.budgetHint")}</div>
+
+    <label class="field" title={t("settings.lastTurnMaxHint")} oncontextmenu={(e) => resetField("last_turn_max", e)}>
+      <span>{t("settings.lastTurnMax")}</span>
+      <span class="numwrap">
+        <input type="number" min="0.01" step="0.1" bind:value={cfg.last_turn_max} />
+        <span class="unit"></span>
+      </span>
+    </label>
+    <div class="hint">{t("settings.lastTurnMaxHint")}</div>
     </div>
     </div>
 

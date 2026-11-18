@@ -13,6 +13,7 @@
     session,
     samples,
     limits = null,
+    lastTurnMax = 1.5,
     onRename,
     onOpenSession,
     onOpenProject,
@@ -24,6 +25,8 @@
     samples: Sample[];
     /** Plan-limit readings for the two dials under the spend figure. */
     limits?: Limits | null;
+    /** Turn cost (USD) at which the "Last:" amount is full red (Settings). */
+    lastTurnMax?: number;
     onRename: () => void;
     onOpenSession: () => void;
     onOpenProject: () => void;
@@ -74,14 +77,12 @@
     }
     return null;
   });
-  // Last-turn colour: the gauge scale, full red at $1.50 (about the 97th percentile
-  // of billed turns in the history cache; median $0.28, p90 $0.99).
-  const LAST_TURN_MAX = 1.5;
+  // Last-turn colour: the gauge scale, full red at `lastTurnMax` dollars.
   let lastColor = $derived.by(() => {
     void $themeTick;
     const fg = spendOverride();
     if (fg) return fg;
-    return lastTurn == null ? "var(--muted)" : gaugeColor(Math.min(1, Math.max(0, lastTurn / LAST_TURN_MAX)));
+    return lastTurn == null ? "var(--muted)" : gaugeColor(Math.min(1, Math.max(0, lastTurn / Math.max(0.01, lastTurnMax))));
   });
   let spendColor = $derived.by(() => {
     void $themeTick;

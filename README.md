@@ -170,6 +170,7 @@ The keys that matter most:
 | `n` | `5` | How many sessions to show |
 | `poll_seconds` | `2` | How often to re-read transcripts |
 | `target_tokens` | `200000` | Where the gauge redlines |
+| `last_turn_max` | `1.5` | Turn cost (USD) at which the "Last:" amount is full red |
 | `dim_hours` | `24` | Rows fade out over this many hours of inactivity |
 | `follow_focus` | `true` | Pin whichever session has focus to the top |
 | `theme` | `auto` | Theme id, or `auto` to follow the OS |

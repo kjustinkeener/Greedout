@@ -413,6 +413,7 @@
   let containerH = $state(0);
   let visible = $state(99);
   let dimHours = $state(24);
+  let lastTurnMax = $state(1.5);
   let showStatusbar = $state(false);
   // Show each session's latest prompt under its title; on by default.
   let showPrompt = $state(true);
@@ -594,6 +595,7 @@
     let unlisten: (() => void) | undefined;
     let unlistenOpacity: (() => void) | undefined;
     let unlistenDim: (() => void) | undefined;
+    let unlistenLastTurn: (() => void) | undefined;
     let unlistenTheme: (() => void) | undefined;
     let unlistenStatusbar: (() => void) | undefined;
     let unlistenPrompt: (() => void) | undefined;
@@ -611,6 +613,7 @@
         applyTheme(cfg0.theme ?? "dark");
         uiScale = cfg0.ui_scale ?? 1;
         dimHours = cfg0.dim_hours ?? 24;
+        lastTurnMax = cfg0.last_turn_max ?? 1.5;
         showStatusbar = cfg0.show_statusbar ?? false;
         showPrompt = cfg0.show_prompt ?? true;
         clickableTitles = cfg0.clickable_titles ?? true;
@@ -638,6 +641,7 @@
         unlistenLimits = await listen<Limits>("limits", (e) => (limits = e.payload));
         // Settings (separate window) pushes a live dim-hours preview on change.
         unlistenDim = await listen<number>("dim-hours", (e) => (dimHours = e.payload));
+        unlistenLastTurn = await listen<number>("last-turn-max", (e) => (lastTurnMax = e.payload));
         // Settings (separate window) toggles the status bar live.
         unlistenStatusbar = await listen<boolean>("show-statusbar", (e) => (showStatusbar = e.payload));
         // Settings toggles the prompt text under each session live.
@@ -672,6 +676,7 @@
       unlistenLimits?.();
       unlistenOpacity?.();
       unlistenDim?.();
+      unlistenLastTurn?.();
       unlistenTheme?.();
       unlistenStatusbar?.();
       unlistenPrompt?.();
@@ -769,6 +774,7 @@
           session={s}
           samples={history.get(s.id) ?? []}
           {limits}
+          {lastTurnMax}
           onRename={() => rename(s)}
           onOpenSession={() => openSession(s)}
           onOpenProject={() => openProject(s)}

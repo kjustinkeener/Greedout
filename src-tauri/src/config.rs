@@ -26,6 +26,8 @@ pub struct Config {
     pub poll_seconds: f64,
     /// Denominator for the gauge (context budget).
     pub target_tokens: u64,
+    /// Cost (USD) of a single turn at which the focus panel's "Last:" amount reaches full red.
+    pub last_turn_max: f64,
     /// Sort the session focused in the Claude app to the top (reads the app's
     /// `main.log`). Best-effort; ignored if the log/marker isn't found.
     pub follow_focus: bool,
@@ -194,6 +196,7 @@ impl Default for Config {
         Config {
             poll_seconds: 0.5,
             target_tokens: 200_000,
+            last_turn_max: 1.5,
             follow_focus: true,
             gauge_per_harness: false,
             show_in_tray: true,

@@ -457,6 +457,7 @@ fn set_config_patch(app: &AppHandle, patch: Map<String, Value>) -> Result<Value,
     }
     crate::set_config(app.clone(), next.clone())?;
     let _ = app.emit("dim-hours", next.dim_hours);
+    let _ = app.emit("last-turn-max", next.last_turn_max);
     let _ = app.emit("show-statusbar", next.show_statusbar);
     let _ = app.emit("show-prompt", next.show_prompt);
     let _ = app.emit("clickable-titles", next.clickable_titles);

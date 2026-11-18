@@ -63,6 +63,17 @@
     n == null ? "--" : n >= 1_000_000 ? `${(n / 1_000_000).toFixed(n % 1_000_000 ? 1 : 0)}M` : `${Math.round(n / 1000)}k`;
   const fmtMB = (b: number) => (b / 1_048_576).toFixed(1);
   const fmtUsd = (n: number) => (n >= 1 ? `$${n.toFixed(2)}` : `${(n * 100).toFixed(1)}¢`);
+  // Cost of the latest billed turn: the step between the last two distinct
+  // cumulative-cost samples. Null until the history holds two.
+  let lastTurn = $derived.by(() => {
+    const end = samples.length - 1;
+    if (end < 1) return null;
+    const cur = samples[end].cost;
+    for (let i = end - 1; i >= 0; i--) {
+      if (samples[i].cost !== cur) return cur - samples[i].cost;
+    }
+    return null;
+  });
   let spendColor = $derived.by(() => {
     void $themeTick;
     return spendFor(session.pct);
@@ -187,6 +198,9 @@
           <span class="val" class:lift={hov} style:color={hov ? hovColor : spendColor}
             >{hov ? hov.value : fmtUsd(session.costUsd)}</span
           >
+        {/if}
+        {#if !hov && !dialHov && lastTurn != null}
+          <span class="last">{t("main.lastTurn", { cost: `$${lastTurn.toFixed(2)}` })}</span>
         {/if}
       </div>
       {#if limits}
@@ -526,6 +540,13 @@
     font-size: calc(1em * var(--size-num) / var(--size-ui));
     font-size-adjust: var(--font-num-adj);
     font-variant-numeric: tabular-nums;
+  }
+  .spend .last {
+    color: var(--muted);
+    font-size: calc(9px * var(--size-ui));
+    font-family: var(--font-num);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .spend .val.hide {
     visibility: hidden;

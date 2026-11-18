@@ -543,7 +543,9 @@
   }
   .spend .last {
     color: var(--muted);
-    font-size: calc(9px * var(--size-ui));
+    font-size: calc(12px * var(--size-ui));
+    line-height: 1;
+    margin-top: -4px;
     font-family: var(--font-num);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;

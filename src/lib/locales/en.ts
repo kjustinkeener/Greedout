@@ -84,7 +84,7 @@ export const en = {
   "main.limitStep3": "Click either dial",
   "main.clearUsage": "Clear usage data",
   "main.limitUsage": "usage",
-  "main.lastTurn": "Last: {cost}",
+  "main.lastTurn": "Last:",
   "main.limitWindow": "window",
   "tip.history": "context and spend over time",
 

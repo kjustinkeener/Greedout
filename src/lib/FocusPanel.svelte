@@ -200,7 +200,7 @@
           >
         {/if}
         {#if !hov && !dialHov && lastTurn != null}
-          <span class="last">{t("main.lastTurn", { cost: `$${lastTurn.toFixed(2)}` })}</span>
+          <span class="last">{t("main.lastTurn")} <span style:color={spendColor}>${lastTurn.toFixed(2)}</span></span>
         {/if}
       </div>
       {#if limits}

@@ -543,7 +543,7 @@
   }
   .spend .last {
     color: var(--fg);
-    font-size: calc(12px * var(--size-ui));
+    font-size: calc(10.5px * var(--size-ui));
     line-height: 1;
     margin: -4px 0 -9px;
     font-family: var(--font-num);

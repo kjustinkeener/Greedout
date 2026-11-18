@@ -542,7 +542,7 @@
     font-variant-numeric: tabular-nums;
   }
   .spend .last {
-    color: var(--muted);
+    color: var(--fg);
     font-size: calc(12px * var(--size-ui));
     line-height: 1;
     margin: -4px 0 -9px;

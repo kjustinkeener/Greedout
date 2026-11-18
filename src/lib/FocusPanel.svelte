@@ -545,7 +545,7 @@
     color: var(--muted);
     font-size: calc(12px * var(--size-ui));
     line-height: 1;
-    margin: -4px 0 -4px;
+    margin: -4px 0 -9px;
     font-family: var(--font-num);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;

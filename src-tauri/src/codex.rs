@@ -511,8 +511,8 @@ pub(crate) fn cache_parse(buf: &[u8], base: u64, carried: Option<&str>, id: &str
 /// activity -- so selecting a thread and sitting there was invisible. The one
 /// place idle selection IS observable is the desktop app's own debug log: opening
 /// or switching to a thread (no turn required) emits a line carrying
-/// `ownerRoutePath=/local/<thread-uuid>`. We tail the newest such log and take the
-/// last route id. Best-effort: any missing path / read error yields None = no pin,
+/// `ownerRoutePath=/local/<thread-uuid>`. We take the newest route event across
+/// the logs. Best-effort: missing paths or read errors yield None = no pin,
 /// same staleness tolerance as Claude's focus sidecar (a stale value just pins the
 /// last thread the user looked at).
 ///
@@ -520,8 +520,7 @@ pub(crate) fn cache_parse(buf: &[u8], base: u64, carried: Option<&str>, id: &str
 /// date-partitioned, so we glob for it rather than reading a fixed path:
 /// `%LOCALAPPDATA%\Packages\OpenAI.Codex_*\LocalCache\Local\Codex\Logs\Y\M\D\*t0*.log`
 /// (only the `t0` renderer log carries route events; t1/t2 are worker/utility).
-/// Returns `(session id, focus timestamp in ms)`. The timestamp is the log file's
-/// mtime, letting the caller compare Codex focus freshness against Claude's
+/// Returns `(session id, focus timestamp in ms)` from the route event, letting the caller compare it against Claude's
 /// `lastFocusedAt` to pick a single globally-focused session across harnesses.
 pub fn focused_session_id() -> Option<(String, u64)> {
     let local = std::env::var_os("LOCALAPPDATA")?;
@@ -533,7 +532,7 @@ pub fn focused_session_id() -> Option<(String, u64)> {
         .join("*").join("*").join("*").join("*t0*.log")
         .to_string_lossy()
         .replace('\\', "/");
-    let newest = glob::glob(&pat)
+    let logs = glob::glob(&pat)
         .ok()?
         .flatten()
         .filter_map(|p| {
@@ -545,9 +544,25 @@ pub fn focused_session_id() -> Option<(String, u64)> {
                 .as_millis() as u64;
             Some((p, ms))
         })
-        .max_by_key(|(_, ms)| *ms)
-        .map(|(p, _)| p)?;
-    last_route(&newest)
+        .collect();
+    newest_route(logs)
+}
+
+fn newest_route(mut logs: Vec<(PathBuf, u64)>) -> Option<(String, u64)> {
+    logs.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    let mut best: Option<(String, u64)> = None;
+    for (path, modified_ms) in logs {
+        // Older files cannot contain a later event than the one already found.
+        if best.as_ref().is_some_and(|(_, t)| modified_ms < *t) {
+            break;
+        }
+        if let Some(route) = last_route(&path) {
+            if best.as_ref().map_or(true, |(_, t)| route.1 > *t) {
+                best = Some(route);
+            }
+        }
+    }
+    best
 }
 
 /// The last `ownerRoutePath=/local/<uuid>` in a Codex desktop log = the most
@@ -760,6 +775,16 @@ mod tests {
         p.push(format!("gxc_{}_{n}.jsonl", std::process::id()));
         std::fs::write(&p, content).unwrap();
         p
+    }
+
+    #[test]
+    fn focus_skips_newer_log_without_route() {
+        let route = tmp_write("2026-12-02T22:22:05.014Z info ownerRoutePath=/local/01a238b5-3937-7fa0-a105-cab82af46342\n");
+        let unrelated = tmp_write("2026-12-02T22:22:08.000Z info renderer activity\n");
+        let result = newest_route(vec![(unrelated.clone(), u64::MAX), (route.clone(), u64::MAX - 1)]);
+        assert_eq!(result.map(|r| r.0).as_deref(), Some("01a238b5-3937-7fa0-a105-cab82af46342"));
+        std::fs::remove_file(route).unwrap();
+        std::fs::remove_file(unrelated).unwrap();
     }
 
     /// A genuine typed Codex prompt (event_msg / item_completed / UserMessage).

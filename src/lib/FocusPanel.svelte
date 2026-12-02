@@ -13,6 +13,7 @@
     session,
     samples,
     limits = null,
+    codexLimits = null,
     lastTurnMax = 1.5,
     onRename,
     onOpenSession,
@@ -25,6 +26,7 @@
     samples: Sample[];
     /** Plan-limit readings for the two dials under the spend figure. */
     limits?: Limits | null;
+    codexLimits?: Limits | null;
     /** Turn cost (USD) at which the "Last:" amount is full red (Settings). */
     lastTurnMax?: number;
     onRename: () => void;
@@ -37,6 +39,16 @@
     /** Titles open the Explorer on click. Off: plain text (dbl-click still renames). */
     linksEnabled?: boolean;
   } = $props();
+
+  let harness = $state("");
+  $effect(() => {
+    const id = session.id;
+    let active = true;
+    harness = "";
+    invoke<string>("session_harness", { id }).then((h) => { if (active) harness = h; }).catch(() => {});
+    return () => { active = false; };
+  });
+  let shownLimits = $derived(harness === "codex" ? codexLimits : harness === "claude-code" ? limits : null);
 
   // Single click explores; double click renames (a short timer lets the double
   // click cancel the pending single-click open).
@@ -131,6 +143,7 @@
   function openMenu(e: MouseEvent) {
     e.preventDefault();
     e.stopPropagation();
+    if (harness !== "claude-code") return;
     // The item is about 130px wide; keep it inside the window.
     menu = { x: Math.min(e.clientX, window.innerWidth - 140), y: Math.min(e.clientY, window.innerHeight - 30) };
   }
@@ -143,6 +156,7 @@
     }
   }
   async function calibrate() {
+    if (harness !== "claude-code") return;
     let ok = true;
     try {
       await invoke("calibrate_limits");
@@ -213,17 +227,17 @@
           <span class="last">{t("main.lastTurn")} <span style:color={lastColor}>${lastTurn.toFixed(2)}</span></span>
         {/if}
       </div>
-      {#if limits}
+      {#if shownLimits}
         <button type="button" class="dials" bind:this={dialsEl} onclick={calibrate}>
           <div class="dial" class:dim={dialHov && dialHov.label !== "5h"} oncontextmenu={(e) => openMenu(e)} role="presentation">
-            <LimitDial label="5h" pct={limits.fiveHour.pct} elapsed={limits.fiveHour.elapsed} hint={t("main.limitHint")} onHover={hoverDial("5h")} />
+            <LimitDial label="5h" pct={shownLimits.fiveHour.pct} elapsed={shownLimits.fiveHour.elapsed} hint={t("main.limitHint")} onHover={hoverDial("5h")} />
           </div>
           <div class="dial" class:dim={dialHov && dialHov.label !== "7d"} oncontextmenu={(e) => openMenu(e)} role="presentation">
-            <LimitDial label="7d" pct={limits.weekly.pct} elapsed={limits.weekly.elapsed} hint={t("main.limitHint")} onHover={hoverDial("7d")} />
+            <LimitDial label="7d" pct={shownLimits.weekly.pct} elapsed={shownLimits.weekly.elapsed} hint={t("main.limitHint")} onHover={hoverDial("7d")} />
           </div>
         </button>
       {/if}
-      {#if dialHov && dialHov.usage == null}
+      {#if harness === "claude-code" && dialHov && dialHov.usage == null}
         <ol class="note">
           <li>{t("main.limitStep1")}</li>
           <li>{t("main.limitStep2")}</li>

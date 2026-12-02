@@ -17,6 +17,7 @@ use crate::scan;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -97,9 +98,62 @@ fn fit_budget(pairs: &[Pair]) -> f64 {
 }
 
 static LATEST: Mutex<Option<Limits>> = Mutex::new(None);
+static LATEST_CODEX: Mutex<Option<Limits>> = Mutex::new(None);
 
 pub fn latest() -> Limits {
     LATEST.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
+}
+
+pub fn latest_codex() -> Limits {
+    LATEST_CODEX.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
+}
+
+// Codex writes account-wide snapshots on token_count events. Identify windows by
+// their duration, not primary/secondary: some plans only have a weekly window.
+fn codex_reading(line: &str, now: i64) -> Option<(i64, Limits)> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    if v["type"] != "event_msg" || v["payload"]["type"] != "token_count" { return None; }
+    let rates = &v["payload"]["rate_limits"];
+    if !rates.is_object() { return None; }
+    if rates["limit_id"].as_str().is_some_and(|id| id != "codex") { return None; }
+    let at = scan::iso_to_millis(v["timestamp"].as_str()?)?;
+    let mut out = Limits::default();
+    for key in ["primary", "secondary"] {
+        let w = &rates[key];
+        let Some(minutes) = w["window_minutes"].as_i64() else { continue };
+        let slot = match minutes { 300 => &mut out.five_hour, 10080 => &mut out.weekly, _ => continue };
+        let Some(pct) = w["used_percent"].as_f64().filter(|p| p.is_finite() && *p >= 0.0) else { continue };
+        let reset = w["resets_at"].as_i64().and_then(|s| s.checked_mul(1000));
+        // An old reading cannot tell us the next window's usage.
+        if reset.is_some_and(|end| end <= now) { continue; }
+        slot.pct = Some(pct / 100.0);
+        slot.resets_at = reset;
+        slot.elapsed = reset.map(|end| ((now - (end - minutes * 60_000)) as f64 / (minutes * 60_000) as f64).clamp(0.0, 1.0));
+    }
+    Some((at, out))
+}
+
+fn codex_limits(now: i64) -> Limits {
+    let mut paths = crate::codex::candidates();
+    paths.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    let mut best: Option<(i64, Limits)> = None;
+    for (path, mtime) in paths {
+        if best.as_ref().is_some_and(|(at, _)| (mtime as i64 + 1) * 1000 < *at) { break; }
+        let Ok(mut file) = std::fs::File::open(path) else { continue };
+        let Ok(meta) = file.metadata() else { continue };
+        let start = meta.len().saturating_sub(1024 * 1024);
+        if file.seek(SeekFrom::Start(start)).is_err() { continue; }
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() { continue; }
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines().rev().filter(|l| l.contains("\"rate_limits\"")) {
+            if let Some(reading) = codex_reading(line, now) {
+                if best.as_ref().is_none_or(|(at, _)| reading.0 > *at) { best = Some(reading); }
+                break;
+            }
+        }
+    }
+    best.map(|(_, limits)| limits).unwrap_or_default()
 }
 
 fn now_ms() -> i64 {
@@ -270,6 +324,9 @@ pub fn clear(app: &tauri::AppHandle) -> Result<Limits, String> {
 pub fn spawn(app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
         let out = estimate(now_ms());
+        let codex = codex_limits(now_ms());
+        if let Ok(mut g) = LATEST_CODEX.lock() { *g = Some(codex.clone()); }
+        { use tauri::Emitter; let _ = app.emit("codex-limits", &codex); }
         config::debug_log(
             &config::load_config(),
             &format!(
@@ -294,6 +351,19 @@ pub fn spawn(app: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_windows_follow_duration_and_expire() {
+        let line = r#"{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":24,"window_minutes":10080,"resets_at":1767830400},"secondary":{"used_percent":50,"window_minutes":300,"resets_at":1767243600}}}}"#;
+        let now = scan::iso_to_millis("2026-01-01T00:00:00Z").unwrap();
+        let (_, result) = codex_reading(line, now).unwrap();
+        assert_eq!(result.weekly.pct, Some(0.24));
+        assert_eq!(result.five_hour.pct, Some(0.5));
+        let (_, expired) = codex_reading(line, now + H5_MS).unwrap();
+        assert_eq!(expired.five_hour.pct, None);
+        assert_eq!(expired.weekly.pct, Some(0.24));
+        assert!(codex_reading(&line.replace("\"codex\"", "\"other\""), now).is_none());
+    }
 
     const REPORT: &str = "Claude Code usage report (2026-11-01T04:37:03.116Z)\nClient: x\n\nPlan limits:\n- session-0: 25% (resets 2026-11-01T06:19:59.632633+00:00)\n- weekly_all-1: 39% (resets 2026-11-05T17:59:59.632650+00:00)\n- weekly_fable-2: 5% (resets 2026-11-05T17:59:59+00:00)\n";
 

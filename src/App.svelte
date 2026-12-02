@@ -405,6 +405,7 @@
 
   let sessions = $state<Session[]>([]);
   let limits = $state<Limits | null>(null);
+  let codexLimits = $state<Limits | null>(null);
   let error = $state<string | null>(null);
   // Auto-fit: render only as many rows as fit the window so the list fills the
   // space and never shows a scrollbar. `mainEl` is the scroll container (kept at
@@ -603,6 +604,7 @@
     let unlistenLocale: (() => void) | undefined;
     let unlistenAgent: (() => void) | undefined;
     let unlistenLimits: (() => void) | undefined;
+    let unlistenCodexLimits: (() => void) | undefined;
     window.addEventListener("wheel", onWheel, { passive: false });
     (async () => {
       try {
@@ -639,6 +641,8 @@
         unlisten = await listen<Session[]>("sessions", (e) => record(e.payload));
         limits = await invoke<Limits>("get_limits");
         unlistenLimits = await listen<Limits>("limits", (e) => (limits = e.payload));
+        codexLimits = await invoke<Limits>("get_codex_limits");
+        unlistenCodexLimits = await listen<Limits>("codex-limits", (e) => (codexLimits = e.payload));
         // Settings (separate window) pushes a live dim-hours preview on change.
         unlistenDim = await listen<number>("dim-hours", (e) => (dimHours = e.payload));
         unlistenLastTurn = await listen<number>("last-turn-max", (e) => (lastTurnMax = e.payload));
@@ -674,6 +678,7 @@
     return () => {
       unlisten?.();
       unlistenLimits?.();
+      unlistenCodexLimits?.();
       unlistenOpacity?.();
       unlistenDim?.();
       unlistenLastTurn?.();
@@ -774,6 +779,7 @@
           session={s}
           samples={history.get(s.id) ?? []}
           {limits}
+          {codexLimits}
           {lastTurnMax}
           onRename={() => rename(s)}
           onOpenSession={() => openSession(s)}

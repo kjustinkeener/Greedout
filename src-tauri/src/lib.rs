@@ -126,6 +126,11 @@ fn get_limits() -> limits::Limits {
     limits::latest()
 }
 
+#[tauri::command]
+fn get_codex_limits() -> limits::Limits {
+    limits::latest_codex()
+}
+
 /// Calibrate the limit dials from a `/usage` report on the clipboard. Reads the
 /// clipboard only here, on the user's click.
 #[tauri::command]
@@ -532,6 +537,7 @@ pub fn run() {
             update::update_apply,
             get_sessions,
             get_limits,
+            get_codex_limits,
             calibrate_limits,
             clear_limits,
             set_pool,

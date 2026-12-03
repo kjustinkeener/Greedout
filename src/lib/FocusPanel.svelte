@@ -231,7 +231,7 @@
         {/if}
       </div>
       {#if shownLimits}
-        <button type="button" class="dials" bind:this={dialsEl} onclick={calibrate}>
+        <button type="button" class="dials" class:single={harness === "codex"} bind:this={dialsEl} onclick={calibrate}>
           {#if harness !== "codex"}
             <div class="dial" class:dim={dialHov && dialHov.label !== "5h"} oncontextmenu={(e) => openMenu(e)} role="presentation">
               <LimitDial label="5h" pct={shownLimits.fiveHour.pct} elapsed={shownLimits.fiveHour.elapsed} hint={t("main.limitHint")} onHover={hoverDial("5h")} />
@@ -542,6 +542,9 @@
     transition: opacity 0.12s;
     flex: 0 1 76px;
     min-width: 0;
+  }
+  .dials.single .dial {
+    max-width: calc((100% - 2px) / 2);
   }
   /* Shown only while a graph line is hovered; floats above the number so the
      dials below never shift as the readout swaps. */

@@ -41,8 +41,11 @@
   } = $props();
 
   let harness = $state("");
+  // Snapshots replace the session object on every poll; only resolve the harness
+  // again when the identity changes, so the dials stay mounted between polls.
+  let sessionId = $derived(session.id);
   $effect(() => {
-    const id = session.id;
+    const id = sessionId;
     let active = true;
     harness = "";
     invoke<string>("session_harness", { id }).then((h) => { if (active) harness = h; }).catch(() => {});

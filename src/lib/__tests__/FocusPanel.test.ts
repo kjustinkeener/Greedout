@@ -1,0 +1,28 @@
+import { describe, expect, it, vi } from "vitest";
+import { render, waitFor } from "@testing-library/svelte";
+import type { Session, Limits } from "../../types";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => "codex") }));
+import { invoke } from "@tauri-apps/api/core";
+import FocusPanel from "../FocusPanel.svelte";
+
+describe("focus panel limits", () => {
+  it("keeps Codex dials mounted when a session snapshot is replaced", async () => {
+    vi.mocked(invoke).mockClear();
+    const session: Session = {
+      id: "codex-1", project: "Project", projectPath: "C:/Project", projectRoot: "C:/Project",
+      subPath: "", title: "Chat", subtitle: "", ctx: 1000, target: 200000, limit: 400000,
+      model: "GPT", modelVersion: "", pct: 0.005, live: true, mtime: 1, sizeBytes: 100,
+      costUsd: 1, focused: true,
+    };
+    const window = { pct: 0.24, cost: 0, budget: 0, elapsed: 0.5, resetsAt: null };
+    const codexLimits: Limits = { fiveHour: window, weekly: window };
+    const props = { session, samples: [], codexLimits, onRename: vi.fn(), onOpenSession: vi.fn(), onOpenProject: vi.fn() };
+    const view = render(FocusPanel, { props });
+    await waitFor(() => expect(view.container.querySelector('[aria-label="7d"]')).toBeTruthy());
+    const dial = view.container.querySelector('[aria-label="7d"]');
+    await view.rerender({ ...props, session: { ...session, costUsd: 2 } });
+    expect(view.container.querySelector('[aria-label="7d"]')).toBe(dial);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+});

@@ -232,9 +232,11 @@
       </div>
       {#if shownLimits}
         <button type="button" class="dials" bind:this={dialsEl} onclick={calibrate}>
-          <div class="dial" class:dim={dialHov && dialHov.label !== "5h"} oncontextmenu={(e) => openMenu(e)} role="presentation">
-            <LimitDial label="5h" pct={shownLimits.fiveHour.pct} elapsed={shownLimits.fiveHour.elapsed} hint={t("main.limitHint")} onHover={hoverDial("5h")} />
-          </div>
+          {#if harness !== "codex"}
+            <div class="dial" class:dim={dialHov && dialHov.label !== "5h"} oncontextmenu={(e) => openMenu(e)} role="presentation">
+              <LimitDial label="5h" pct={shownLimits.fiveHour.pct} elapsed={shownLimits.fiveHour.elapsed} hint={t("main.limitHint")} onHover={hoverDial("5h")} />
+            </div>
+          {/if}
           <div class="dial" class:dim={dialHov && dialHov.label !== "7d"} oncontextmenu={(e) => openMenu(e)} role="presentation">
             <LimitDial label="7d" pct={shownLimits.weekly.pct} elapsed={shownLimits.weekly.elapsed} hint={t("main.limitHint")} onHover={hoverDial("7d")} />
           </div>

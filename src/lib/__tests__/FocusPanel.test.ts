@@ -20,6 +20,7 @@ describe("focus panel limits", () => {
     const props = { session, samples: [], codexLimits, onRename: vi.fn(), onOpenSession: vi.fn(), onOpenProject: vi.fn() };
     const view = render(FocusPanel, { props });
     await waitFor(() => expect(view.container.querySelector('[aria-label="7d"]')).toBeTruthy());
+    expect(view.container.querySelector('[aria-label="5h"]')).toBeNull();
     const dial = view.container.querySelector('[aria-label="7d"]');
     await view.rerender({ ...props, session: { ...session, costUsd: 2 } });
     expect(view.container.querySelector('[aria-label="7d"]')).toBe(dial);

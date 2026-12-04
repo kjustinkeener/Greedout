@@ -6,6 +6,20 @@ documented in the GitHub Releases notes and the `v*` git tags.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-04
+
+### Added
+- The focus panel shows the last turn's cost ("Last:") under the spend figure, colored by its size and full red at $1.50. The threshold is "Last-turn red ($)" in Settings (`last_turn_max` in the config).
+- When a Codex session is focused, the panel shows a weekly plan-usage dial read from Codex's own session logs.
+
+### Changed
+- The Save on Token Costs window puts the second sentence of its intro on its own line.
+- Debug builds use their own data folder, control pipe and screenshots (`.greedout-dev`), so running a development build leaves the installed app's data alone.
+
+### Fixed
+- Following the focused Codex thread works when its route events are spread across several desktop app logs.
+- The plan-limit dials stay in place between polls.
+
 ## [0.5.1] - 2026-11-06
 
 ### Changed

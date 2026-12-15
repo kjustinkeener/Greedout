@@ -9,8 +9,9 @@
 //! Sessions the index has not caught up with yet are searched straight from disk.
 
 use crate::codex;
-use crate::config::{codex_dir, cursor_dir};
+use crate::config::{antigravity_dir, codex_dir, cursor_dir};
 use crate::cursor;
+use crate::antigravity;
 use crate::grouping;
 use crate::cache;
 use crate::scan;
@@ -288,6 +289,7 @@ fn harness_label(h: &str) -> String {
         "claude-code" => "Claude Code".to_string(),
         "codex" => "Codex".to_string(),
         "cursor" => "Cursor".to_string(),
+        "antigravity" => "Antigravity".to_string(),
         other => other.to_string(),
     }
 }
@@ -382,7 +384,11 @@ fn index_session(p: &Pending) {
         }
         let end = if pos + want >= p.offset { buf.len() } else { memchr::memrchr(b'\n', &buf).map_or(buf.len(), |i| i + 1) };
         let raw = String::from_utf8_lossy(&buf[..end]);
-        let doc = if p.harness == 2 { codex::read_chat_doc(path, &raw) } else { read_chat_doc(path, &raw) };
+        let doc = match p.harness {
+            2 => codex::read_chat_doc(path, &raw),
+            4 => antigravity::read_chat_doc(path, &raw),
+            _ => read_chat_doc(path, &raw),
+        };
         let intro = doc.first_user.as_deref().map(short_title);
         let next = pos + end as u64;
         let stored = cache::with_db(|conn| {
@@ -722,6 +728,7 @@ pub fn run_search(app: tauri::AppHandle, query: String) {
         })
         .unwrap_or_default();
         all_paths.extend(cursor::candidates().into_iter().map(|(p, _)| p));
+        all_paths.extend(antigravity::candidates().into_iter().map(|(p, _)| p));
         let paths: Vec<PathBuf> =
             all_paths.into_iter().filter(|p| !indexed.contains(p.to_string_lossy().as_ref())).collect();
         let total = paths.len() as u64;
@@ -1044,11 +1051,23 @@ fn search_one(
         return None;
     }
     let is_codex = path.starts_with(cdir);
-    let doc = if is_codex { codex::read_chat_doc(path, &raw) } else { read_chat_doc(path, &raw) };
+    // Antigravity transcripts live under `brain\<id>\.system_generated\logs`, so the
+    // file's own name and parent mean nothing: the id is the brain folder and the
+    // project is the conversation's workspace folder from its metadata DB.
+    let is_ag = path.starts_with(&antigravity_dir());
+    let doc = if is_codex {
+        codex::read_chat_doc(path, &raw)
+    } else if is_ag {
+        antigravity::read_chat_doc(path, &raw)
+    } else {
+        read_chat_doc(path, &raw)
+    };
     let lower = doc.text.to_lowercase();
     let score = score_text(&lower, full, terms)?;
     let id = if is_codex {
         codex::id_from_path(path)
+    } else if is_ag {
+        antigravity::id_from_path(path)
     } else {
         path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
     };
@@ -1056,6 +1075,9 @@ fn search_one(
     let last_ms = doc.last_ts.as_deref().and_then(scan::iso_to_millis).unwrap_or(mtime);
     let first_ms = doc.first_ts.as_deref().and_then(scan::iso_to_millis).unwrap_or(last_ms);
     let project_path = doc.cwd.clone().unwrap_or_else(|| {
+        if is_ag {
+            return "Antigravity".to_string();
+        }
         let dir = path
             .parent()
             .and_then(|p| p.file_name())
@@ -1065,7 +1087,7 @@ fn search_one(
     });
     // Codex rollouts sit under a dated folder, not an encoded project dir, so group by
     // the session's own cwd (its real project) instead.
-    let decoded = if is_codex {
+    let decoded = if is_codex || is_ag {
         project_path.clone()
     } else {
         path.parent()
@@ -1095,7 +1117,13 @@ fn search_one(
         last_ms,
         score,
         snippet,
-        harness: if is_codex { "codex".into() } else { HARNESS.into() },
+        harness: if is_codex {
+            "codex".into()
+        } else if is_ag {
+            "antigravity".into()
+        } else {
+            HARNESS.into()
+        },
     })
 }
 

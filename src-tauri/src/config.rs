@@ -261,6 +261,17 @@ pub fn cursor_db_path() -> PathBuf {
     cursor_dir().join("User").join("globalStorage").join("state.vscdb")
 }
 
+/// `~/.gemini/antigravity`: the Google Antigravity (Gemini) home. One folder per
+/// conversation under `brain\<conversation-uuid>\`, each holding its JSONL transcript
+/// (see antigravity.rs), plus a global `conversation_summaries.db` for titles and
+/// workspaces. Honors ANTIGRAVITY_HOME if set.
+pub fn antigravity_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("ANTIGRAVITY_HOME") {
+        return PathBuf::from(dir);
+    }
+    dirs::home_dir().unwrap_or_default().join(".gemini").join("antigravity")
+}
+
 /// Folder name under the profile for the data dir and the install. Debug builds use their
 /// own, so running dev never reads or writes the installed app's config or cache.
 pub const DIR_NAME: &str = if cfg!(debug_assertions) { ".greedout-dev" } else { ".greedout" };

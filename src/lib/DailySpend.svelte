@@ -269,7 +269,8 @@
     last: number; // session's overall last-activity time (mtime), epoch ms
   }
   // Short harness label for the chooser badge (mirrors Baseline.svelte).
-  const harnessLabel = (h: string): string => (h === "codex" ? "Codex" : "Claude");
+  const harnessLabel = (h: string): string =>
+    h === "codex" ? "Codex" : h === "cursor" ? "Cursor" : h === "antigravity" ? "Antigravity" : "Claude";
   interface Lane {
     key: string; // full project path (unique); `project` is only the leaf label
     project: string;

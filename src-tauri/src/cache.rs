@@ -2,7 +2,7 @@
 //! once and kept in `cache.sqlite` as a hierarchy of tables, each level nested in
 //! the one above and each storing its own totals.
 //!
-//!   harnesses    Claude Code, Codex, Cursor
+//!   harnesses    Claude Code, Codex, Cursor, Antigravity
 //!   projects     the folded groups the user sees (see `grouping`), across harnesses
 //!   directories  one working directory of one harness; sessions point at it
 //!   sessions     one transcript (or one Cursor chat); a subagent run is a session
@@ -46,10 +46,11 @@ pub(crate) const D7_MS: i64 = 7 * 24 * 3600 * 1000;
 const CLAUDE: i64 = 1;
 const CODEX: i64 = 2;
 const CURSOR: i64 = 3;
+const ANTIGRAVITY: i64 = 4;
 
 /// Bump when the tables, the parsing or the price table in `scan::model_info`
 /// change: a database from another version is dropped and rebuilt on next launch.
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 const TABLES: [&str; 12] = [
     "meta", "windows", "daily", "spawn_links", "chat_fts", "chat_chunks", "turns", "exchanges", "sessions",
@@ -62,7 +63,7 @@ CREATE TABLE harnesses (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
     cost REAL NOT NULL DEFAULT 0, n_turns INTEGER NOT NULL DEFAULT 0
 );
-INSERT INTO harnesses (id, name) VALUES (1, 'claude-code'), (2, 'codex'), (3, 'cursor');
+INSERT INTO harnesses (id, name) VALUES (1, 'claude-code'), (2, 'codex'), (3, 'cursor'), (4, 'antigravity');
 CREATE TABLE projects (
     id INTEGER PRIMARY KEY, root TEXT NOT NULL UNIQUE, label TEXT NOT NULL,
     cost REAL NOT NULL DEFAULT 0, n_turns INTEGER NOT NULL DEFAULT 0
@@ -1275,6 +1276,21 @@ fn sync_codex(tx: &Connection, files: &[PathBuf]) -> rusqlite::Result<usize> {
     Ok(n)
 }
 
+/// The given Antigravity transcripts. Like Codex these are plain JSONL files with real
+/// per-turn usage, so they take the same incremental path.
+fn sync_antigravity(tx: &Connection, files: &[PathBuf]) -> rusqlite::Result<usize> {
+    let mut n = 0;
+    for p in files {
+        let id = crate::antigravity::id_from_path(p);
+        let Ok(md) = std::fs::metadata(p) else { continue };
+        let parse = |buf: &[u8], base: u64, model: Option<&str>| crate::antigravity::cache_parse(buf, base, model, &id);
+        if sync_file(tx, ANTIGRAVITY, p, &md, &id, &id, None, &|| "Antigravity".to_string(), &parse)? {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// Every Cursor chat whose version changed since it was last read. All chats live
 /// in one shared database, so its modified time gates the whole pass.
 fn sync_cursor(tx: &Connection) -> rusqlite::Result<usize> {
@@ -1435,6 +1451,7 @@ fn sync_sources(
     conn: &Connection,
     claude_root: &Path,
     codex: &[PathBuf],
+    antigravity: &[PathBuf],
     cursor: bool,
     ph: &mut Phases,
 ) -> rusqlite::Result<usize> {
@@ -1445,6 +1462,8 @@ fn sync_sources(
     ph.mark("claude");
     files += sync_codex(&tx, codex)?;
     ph.mark("codex");
+    files += sync_antigravity(&tx, antigravity)?;
+    ph.mark("antigravity");
     if cursor {
         files += sync_cursor(&tx)?;
     }
@@ -1701,7 +1720,9 @@ fn sync(conn: &Connection) -> rusqlite::Result<()> {
     let mut ph = Phases::new();
     let codex: Vec<PathBuf> = crate::codex::candidates().into_iter().map(|(p, _)| p).collect();
     ph.mark("list codex");
-    let files = sync_sources(conn, &config::claude_dir().join("projects"), &codex, true, &mut ph)?;
+    let antigravity: Vec<PathBuf> = crate::antigravity::candidates().into_iter().map(|(p, _)| p).collect();
+    ph.mark("list antigravity");
+    let files = sync_sources(conn, &config::claude_dir().join("projects"), &codex, &antigravity, true, &mut ph)?;
     config::debug_log(
         &config::load_config(),
         &format!(
@@ -2021,7 +2042,7 @@ mod tests {
     }
 
     fn run(conn: &Connection, root: &Path) -> usize {
-        sync_sources(conn, root, &[], false, &mut Phases::new()).unwrap()
+        sync_sources(conn, root, &[], &[], false, &mut Phases::new()).unwrap()
     }
 
     fn q<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {

@@ -165,6 +165,9 @@ pub fn analyze(id: &str) -> Report {
     if is_cursor(id) {
         return analyze_cursor(id);
     }
+    if is_antigravity(id) {
+        return analyze_antigravity(id);
+    }
     let Some(path) = scan::transcript_path(id) else {
         return Report::err("No transcript found for this session yet.");
     };
@@ -560,6 +563,8 @@ fn blocks_for(id: &str) -> Vec<Blk> {
         parse_blocks_codex(id)
     } else if is_cursor(id) {
         parse_blocks_cursor(id)
+    } else if is_antigravity(id) {
+        parse_blocks_antigravity(id)
     } else {
         parse_blocks(id)
     }
@@ -571,8 +576,14 @@ fn is_cursor(id: &str) -> bool {
         && crate::cursor::candidates().iter().any(|(p, _)| crate::cursor::id_from_path(p) == id)
 }
 
+/// An Antigravity conversation id: not a Claude transcript, but a known brain folder.
+fn is_antigravity(id: &str) -> bool {
+    scan::transcript_path(id).is_none()
+        && crate::antigravity::candidates().iter().any(|(p, _)| crate::antigravity::id_from_path(p) == id)
+}
+
 /// The harness that owns a session id, as the cache's harness value
-/// ("claude"/"codex"/"cursor"). Lets the Context Explorer set its harness when it is
+/// ("claude-code"/"codex"/"cursor"/"antigravity"). Lets the Context Explorer set its harness when it is
 /// opened directly on a session (a gauge/Daily-Spend click), so navigating up the
 /// breadcrumb resolves the session's real project instead of defaulting to Claude.
 pub fn harness_of(id: &str) -> String {
@@ -580,6 +591,8 @@ pub fn harness_of(id: &str) -> String {
         "codex".into()
     } else if is_cursor(id) {
         "cursor".into()
+    } else if is_antigravity(id) {
+        "antigravity".into()
     } else {
         "claude-code".into()
     }
@@ -650,6 +663,74 @@ fn analyze_cursor(id: &str) -> Report {
             let _ = created;
             String::new()
         },
+        cost_rate,
+        cost_in,
+        cost_out,
+        nodes,
+    }
+}
+
+/// An Antigravity conversation's messages as ordered blocks. Like Cursor, only
+/// user/agent bubbles are exposed (tool chatter is skipped), so every non-empty
+/// turn is one User or Agent block and a new turn begins at each user turn.
+/// Timestamps are real here (transcript.jsonl carries them), so fill `ts`.
+fn parse_blocks_antigravity(id: &str) -> Vec<Blk> {
+    let mut blocks = Vec::new();
+    let mut turn: u32 = 0;
+    for (is_user, text, ts) in crate::antigravity::chat_blocks(id) {
+        if is_user {
+            turn += 1;
+        }
+        let label = if is_user { "User" } else { "Agent" };
+        let ts = ts.map(crate::antigravity::millis_to_iso).unwrap_or_default();
+        blocks.push(Blk { turn, label: label.into(), full: text, ts });
+    }
+    blocks
+}
+
+/// Context Explorer analysis for an Antigravity conversation. Its billed turns carry
+/// a real context fill (`input_tokens + cache_read_tokens`) but no per-category
+/// breakdown, so the tree is a single estimated Messages node (chars/4 per bubble)
+/// reconciled to that real total, mirroring `analyze_cursor`.
+fn analyze_antigravity(id: &str) -> Report {
+    let Some((ctx, limit, model, _first_ms)) = crate::antigravity::baseline_meter(id) else {
+        return Report::err("No Antigravity conversation found for this session yet.");
+    };
+    let mi = scan::model_info(model.as_deref().unwrap_or(""));
+    let cost_in = mi.price_in / 1_000_000.0;
+    let cost_out = mi.price_out / 1_000_000.0;
+    let cost_rate = mi.price_cache_read / 1_000_000.0;
+
+    let blocks = parse_blocks_antigravity(id);
+    let chat_est: u64 = blocks.iter().map(|b| est_tokens(b.full.len())).sum();
+
+    let factor = match ctx {
+        Some(t) if chat_est > 0 => t as f64 / chat_est as f64,
+        _ => 1.0,
+    };
+    let scale = |t: u64| (t as f64 * factor).round() as u64;
+    let total = ctx.unwrap_or(chat_est);
+    let max = limit.unwrap_or(mi.context_max);
+
+    let mut nodes: Vec<Node> = Vec::new();
+    if chat_est > 0 {
+        nodes.push(Node::leaf(
+            "Messages",
+            scale(chat_est),
+            "messages",
+            "the conversation so far (grows over time)",
+        ));
+    }
+
+    Report {
+        ok: true,
+        message: String::new(),
+        needs_context: false,
+        total,
+        max,
+        // "as of" the last block's timestamp: the meter reflects the newest billed
+        // turn, so the newest bubble is the closest honest instant.
+        captured_at: blocks.last().map(|b| b.ts.clone()).unwrap_or_default(),
         cost_rate,
         cost_in,
         cost_out,

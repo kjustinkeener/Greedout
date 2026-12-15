@@ -25,6 +25,7 @@ enum Harness {
     Claude,
     Codex,
     Cursor,
+    Antigravity,
 }
 
 /// Pricing and context limits for one model. Prices are USD per million tokens
@@ -155,6 +156,19 @@ pub(crate) fn model_info(model: &str) -> ModelInfo {
             price_cache_write: 2.0, price_cache_read: 0.50,
             context_max: 500_000 };
     }
+    // --- Google Gemini (Antigravity; e.g. "gemini-4-neon-low", "gemini-4-hydrogen-low") ---
+    // Antigravity reports internal codenames: `gemini-<major>-<codename>-<thinking level>`.
+    // No public price list covers the codenames, so every Gemini id is priced at one
+    // flat mid-tier rate and its spend is an ESTIMATE (the token COUNTS are real --
+    // Antigravity logs per-turn input/cache_read/output -- only the rates are guessed).
+    // Cache-read at 0.1x input, the usual Gemini implicit-cache discount. The 1M window
+    // is Gemini's standard long-context size; Antigravity persists no per-session
+    // window, so this row is the only source for the gauge's hard limit.
+    if m.contains("gemini") {
+        return ModelInfo { label: "Gemini", price_in: 1.25, price_out: 10.0,
+            price_cache_write: 1.25, price_cache_read: 0.15,
+            context_max: 1_000_000 };
+    }
     // --- future: other cloud models go here ---
     ModelInfo { label: "?", price_in: 15.0, price_out: 75.0,
         price_cache_write: 18.75, price_cache_read: 1.50,
@@ -273,24 +287,38 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Resolve which harness owns focus, as a code: 0 none, 1 Claude, 2 Codex, 3 Cursor.
+/// Resolve which harness owns focus, as a code: 0 none, 1 Claude, 2 Codex, 3 Cursor,
+/// 4 Antigravity.
 ///
 /// `app` is the frontmost app's code (from the foreground exe, or the remembered last
 /// app when the foreground is some other window). Each `*_ts` is that harness's
 /// selection timestamp if it currently has a focused session, else None. When the
 /// frontmost app has a focused session it wins outright; otherwise the newest
-/// selection timestamp wins (ties resolve Claude > Codex > Cursor by array order).
-fn pick_focus(app: u8, claude_ts: Option<u64>, codex_ts: Option<u64>, cursor_ts: Option<u64>) -> u8 {
+/// selection timestamp wins (ties resolve Claude > Codex > Cursor > Antigravity by
+/// array order).
+fn pick_focus(
+    app: u8,
+    claude_ts: Option<u64>,
+    codex_ts: Option<u64>,
+    cursor_ts: Option<u64>,
+    antigravity_ts: Option<u64>,
+) -> u8 {
     match app {
         2 if codex_ts.is_some() => 2,
         1 if claude_ts.is_some() => 1,
         3 if cursor_ts.is_some() => 3,
+        4 if antigravity_ts.is_some() => 4,
         _ => {
             // Newest selection wins; strict `>` keeps the earliest entry on a tie, so
-            // equal timestamps resolve Claude > Codex > Cursor (array order).
+            // equal timestamps resolve Claude > Codex > Cursor > Antigravity (order).
             let mut best = 0u8;
             let mut best_ts: Option<u64> = None;
-            for (w, t) in [(1u8, claude_ts), (2, codex_ts), (3, cursor_ts)] {
+            for (w, t) in [
+                (1u8, claude_ts),
+                (2, codex_ts),
+                (3, cursor_ts),
+                (4, antigravity_ts),
+            ] {
                 if let Some(t) = t {
                     if best_ts.map_or(true, |b| t > b) {
                         best = w;
@@ -329,6 +357,7 @@ pub fn scan(cfg: &Config, labels: &HashMap<String, String>) -> Vec<Session> {
     let mut t_claude = std::time::Duration::ZERO;
     let mut t_codex = std::time::Duration::ZERO;
     let mut t_cursor = std::time::Duration::ZERO;
+    let mut t_antigravity = std::time::Duration::ZERO;
     let mut t_fg = std::time::Duration::ZERO;
     fn timed<T>(slot: &mut std::time::Duration, f: impl FnOnce() -> T) -> T {
         let t = std::time::Instant::now();
@@ -336,19 +365,21 @@ pub fn scan(cfg: &Config, labels: &HashMap<String, String>) -> Vec<Session> {
         *slot = t.elapsed();
         out
     }
-    let (focused, codex_focused, cursor_focused) = if cfg.follow_focus && cfg.gauge_per_harness {
+    let (focused, codex_focused, cursor_focused, antigravity_focused) = if cfg.follow_focus && cfg.gauge_per_harness {
         // One gauge PER HARNESS: pin each harness's own focused session to the top
-        // independently, so a Claude, a Codex and a Cursor panel can show at once. No
-        // cross-harness tiebreak -- every winner is kept.
+        // independently, so a Claude, a Codex, a Cursor and an Antigravity panel can
+        // show at once. No cross-harness tiebreak -- every winner is kept.
         (
             timed(&mut t_claude, focused_session_id).map(|(id, _)| id),
             timed(&mut t_codex, crate::codex::focused_session_id).map(|(id, _)| id),
             timed(&mut t_cursor, crate::cursor::focused_session_id).map(|(id, _)| id),
+            timed(&mut t_antigravity, crate::antigravity::focused_session_id).map(|(id, _)| id),
         )
     } else if cfg.follow_focus {
         let claude = timed(&mut t_claude, focused_session_id);
         let codex = timed(&mut t_codex, crate::codex::focused_session_id);
         let cursor = timed(&mut t_cursor, crate::cursor::focused_session_id);
+        let antigravity = timed(&mut t_antigravity, crate::antigravity::focused_session_id);
         // A bare alt-tab between the apps writes nothing to any of their logs (Claude
         // rewrites `lastFocusedAt` only on a within-Claude thread switch; Codex logs a
         // route line only when a DIFFERENT thread is selected; Cursor logs nothing on
@@ -361,33 +392,36 @@ pub fn scan(cfg: &Config, labels: &HashMap<String, String>) -> Vec<Session> {
         // AWAY to some other window (a browser, an editor) holds the last app you were
         // actually in rather than flipping by stale timestamps.
         use std::sync::atomic::{AtomicU8, Ordering};
-        static LAST_FG: AtomicU8 = AtomicU8::new(0); // 0 unknown, 1 claude, 2 codex, 3 cursor
+        static LAST_FG: AtomicU8 = AtomicU8::new(0); // 0 unknown, 1 claude, 2 codex, 3 cursor, 4 antigravity
         let fg = timed(&mut t_fg, foreground_exe);
         let app = match fg.as_deref() {
             Some("chatgpt.exe") => 2,
             Some("claude.exe") => 1,
             Some("cursor.exe") => 3,
+            Some("antigravity.exe") => 4,
             _ => LAST_FG.load(Ordering::Relaxed), // other window: keep last app
         };
-        // Single winner across all three harnesses; the other two are dropped so with
+        // Single winner across all four harnesses; the others are dropped so with
         // n=1 the one gauge tracks true focus across apps.
         let winner = pick_focus(
             app,
             claude.as_ref().map(|(_, t)| *t),
             codex.as_ref().map(|(_, t)| *t),
             cursor.as_ref().map(|(_, t)| *t),
+            antigravity.as_ref().map(|(_, t)| *t),
         );
         if winner != 0 {
             LAST_FG.store(winner, Ordering::Relaxed);
         }
         match winner {
-            1 => (claude.map(|(id, _)| id), None, None),
-            2 => (None, codex.map(|(id, _)| id), None),
-            3 => (None, None, cursor.map(|(id, _)| id)),
-            _ => (None, None, None),
+            1 => (claude.map(|(id, _)| id), None, None, None),
+            2 => (None, codex.map(|(id, _)| id), None, None),
+            3 => (None, None, cursor.map(|(id, _)| id), None),
+            4 => (None, None, None, antigravity.map(|(id, _)| id)),
+            _ => (None, None, None, None),
         }
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
 
     // (path, mtime) for every transcript. We keep the list ALWAYS full: rather
@@ -426,6 +460,9 @@ pub fn scan(cfg: &Config, labels: &HashMap<String, String>) -> Vec<Session> {
     for (path, mtime) in crate::cursor::candidates() {
         candidates.push((path, mtime, Harness::Cursor));
     }
+    for (path, mtime) in crate::antigravity::candidates() {
+        candidates.push((path, mtime, Harness::Antigravity));
+    }
     let t_cands = t_start.elapsed();
 
     // Sort key: the focused session is pinned to the very top; everything else ranks
@@ -445,6 +482,10 @@ pub fn scan(cfg: &Config, labels: &HashMap<String, String>) -> Vec<Session> {
             Harness::Cursor => cursor_focused
                 .as_deref()
                 .map(|f| crate::cursor::id_from_path(p) == f)
+                .unwrap_or(false),
+            Harness::Antigravity => antigravity_focused
+                .as_deref()
+                .map(|f| crate::antigravity::id_from_path(p) == f)
                 .unwrap_or(false),
         };
         if focused_here {
@@ -472,11 +513,16 @@ pub fn scan(cfg: &Config, labels: &HashMap<String, String>) -> Vec<Session> {
             Harness::Claude => 0u8,
             Harness::Codex => 1,
             Harness::Cursor => 2,
+            Harness::Antigravity => 3,
         };
-        let stem = p
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        // Antigravity's transcripts are all named `transcript.jsonl` (the conversation
+        // id is the FOLDER), so the file stem alone would collapse every session into
+        // one key -- use the adapter's id for that harness.
+        let stem = if matches!(h, Harness::Antigravity) {
+            crate::antigravity::id_from_path(p)
+        } else {
+            p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+        };
         seen_ids.insert((tag, stem))
     });
     candidates.truncate(max_pool);
@@ -485,18 +531,20 @@ pub fn scan(cfg: &Config, labels: &HashMap<String, String>) -> Vec<Session> {
         let top: Vec<String> = candidates
             .iter()
             .take(3)
-            .map(|(p, m, _)| {
-                format!(
-                    "{}@{}",
-                    p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-                    m
-                )
+            .map(|(p, m, h)| {
+                let stem = if matches!(h, Harness::Antigravity) {
+                    crate::antigravity::id_from_path(p)
+                } else {
+                    p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+                };
+                format!("{stem}@{m}")
             })
             .collect();
         crate::config::debug_log(
             cfg,
             &format!(
                 "focus claude={focused:?} codex={codex_focused:?} cursor={cursor_focused:?} \
+                 antigravity={antigravity_focused:?} \
                  sidecar_dirs={:?} top=[{}]",
                 claude_sessions_dirs(),
                 top.join(", ")
@@ -517,6 +565,13 @@ pub fn scan(cfg: &Config, labels: &HashMap<String, String>) -> Vec<Session> {
                 Harness::Cursor => {
                     crate::cursor::build_session(&path, mtime, now, cfg, cursor_focused.as_deref())
                 }
+                Harness::Antigravity => crate::antigravity::build_session(
+                    &path,
+                    mtime,
+                    now,
+                    cfg,
+                    antigravity_focused.as_deref(),
+                ),
                 Harness::Claude => build_session(&path, mtime, now, cfg, labels, focused.as_deref()),
             };
             if crate::config::debug_enabled() {
@@ -533,7 +588,7 @@ pub fn scan(cfg: &Config, labels: &HashMap<String, String>) -> Vec<Session> {
         crate::config::debug_log(
             cfg,
             &format!(
-                "scan phases: focus {t_focus:?} (claude {t_claude:?}, codex {t_codex:?}, cursor {t_cursor:?}, fg {t_fg:?}), glob {:?}, codex+cursor {:?}, sort {:?}, build {:?} (slowest: {}), group {:?}, total {:?}",
+                "scan phases: focus {t_focus:?} (claude {t_claude:?}, codex {t_codex:?}, cursor {t_cursor:?}, antigravity {t_antigravity:?}, fg {t_fg:?}), glob {:?}, harnesses {:?}, sort {:?}, build {:?} (slowest: {}), group {:?}, total {:?}",
                 t_glob - t_focus,
                 t_cands - t_glob,
                 t_sorted - t_cands,
@@ -1278,14 +1333,19 @@ pub fn session_history(id: &str) -> Vec<Sample> {
         .to_string_lossy()
         .replace('\\', "/");
     let Some(path) = glob::glob(&pattern).ok().and_then(|mut g| g.find_map(Result::ok)) else {
-        // Not a Claude transcript: it may be a Codex or a Cursor session (each a
-        // different id space and on-disk format). Try Codex first; if that id isn't
-        // one of its rollouts (empty curve), fall through to Cursor's composer DB.
+        // Not a Claude transcript: it may be a Codex, Cursor or Antigravity session
+        // (each a different id space and on-disk format). Try Codex first; if that id
+        // isn't one of its rollouts (empty curve), fall through to Cursor's composer DB,
+        // then Antigravity's brain folder.
         let codex = crate::codex::history(id);
         if !codex.is_empty() {
             return codex;
         }
-        return crate::cursor::history(id);
+        let cursor = crate::cursor::history(id);
+        if !cursor.is_empty() {
+            return cursor;
+        }
+        return crate::antigravity::history(id);
     };
     let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
 
@@ -1623,37 +1683,45 @@ mod tests {
     fn pick_focus_frontmost_app_with_a_session_wins_over_a_newer_other() {
         // Cursor is frontmost (app=3) with an older selection; a fresher Claude
         // selection must NOT steal focus while Cursor is the app you're looking at.
-        assert_eq!(pick_focus(3, Some(9_000), None, Some(1_000)), 3);
-        assert_eq!(pick_focus(1, Some(1_000), Some(9_000), None), 1);
-        assert_eq!(pick_focus(2, None, Some(1_000), Some(9_000)), 2);
+        assert_eq!(pick_focus(3, Some(9_000), None, Some(1_000), None), 3);
+        assert_eq!(pick_focus(1, Some(1_000), Some(9_000), None, None), 1);
+        assert_eq!(pick_focus(2, None, Some(1_000), Some(9_000), None), 2);
+        // Antigravity frontmost (app=4) with an older selection: a fresher Claude
+        // selection must not steal focus either.
+        assert_eq!(pick_focus(4, Some(9_000), None, None, Some(1_000)), 4);
     }
 
     #[test]
     fn pick_focus_frontmost_app_without_a_session_falls_back_to_newest() {
         // Cursor is frontmost but has no focused composer: the newest selection among
         // the others wins instead of pinning nothing.
-        assert_eq!(pick_focus(3, Some(5_000), Some(8_000), None), 2);
-        assert_eq!(pick_focus(3, Some(8_000), Some(5_000), None), 1);
+        assert_eq!(pick_focus(3, Some(5_000), Some(8_000), None, None), 2);
+        assert_eq!(pick_focus(3, Some(8_000), Some(5_000), None, None), 1);
+        // Antigravity frontmost with nothing focused: newest of the rest wins.
+        assert_eq!(pick_focus(4, Some(5_000), None, Some(8_000), None), 3);
     }
 
     #[test]
     fn pick_focus_unknown_app_uses_newest_timestamp() {
         // app=0 (no foreground app, nothing remembered): pure newest-selection wins.
-        assert_eq!(pick_focus(0, Some(1_000), Some(2_000), Some(3_000)), 3);
-        assert_eq!(pick_focus(0, Some(3_000), Some(2_000), Some(1_000)), 1);
+        assert_eq!(pick_focus(0, Some(1_000), Some(2_000), Some(3_000), None), 3);
+        assert_eq!(pick_focus(0, Some(1_000), Some(2_000), Some(3_000), Some(4_000)), 4);
+        assert_eq!(pick_focus(0, Some(3_000), Some(2_000), Some(1_000), None), 1);
     }
 
     #[test]
     fn pick_focus_none_available_is_zero() {
-        assert_eq!(pick_focus(0, None, None, None), 0);
-        assert_eq!(pick_focus(3, None, None, None), 0);
+        assert_eq!(pick_focus(0, None, None, None, None), 0);
+        assert_eq!(pick_focus(3, None, None, None, None), 0);
     }
 
     #[test]
     fn pick_focus_timestamp_tie_prefers_claude_then_codex() {
-        // Equal timestamps resolve by array order: Claude > Codex > Cursor.
-        assert_eq!(pick_focus(0, Some(5_000), Some(5_000), Some(5_000)), 1);
-        assert_eq!(pick_focus(0, None, Some(5_000), Some(5_000)), 2);
+        // Equal timestamps resolve by array order: Claude > Codex > Cursor > Antigravity.
+        assert_eq!(pick_focus(0, Some(5_000), Some(5_000), Some(5_000), None), 1);
+        assert_eq!(pick_focus(0, None, Some(5_000), Some(5_000), None), 2);
+        assert_eq!(pick_focus(0, None, None, Some(5_000), Some(5_000)), 3);
+        assert_eq!(pick_focus(0, None, None, None, Some(5_000)), 4);
     }
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);

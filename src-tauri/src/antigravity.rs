@@ -23,10 +23,11 @@
 //!   * `GENERIC` lines are tool chatter (no tokens); `USER_INPUT` lines are the user's
 //!     turns (wrapped in `<USER_REQUEST>…</USER_REQUEST>` plus metadata blocks).
 //!
-//! Focus: Antigravity writes no selection marker anywhere (`antigravity_state.pbtxt`
-//! only holds a `MODEL_PLACEHOLDER_…` model id), so `focused_session_id()` returns the
-//! most-recently-written transcript and lets scan.rs's OS-foreground gate on
-//! `antigravity.exe` decide whether that counts as focused.
+//! Focus: Antigravity writes no selection marker to disk, but sets its top-level window
+//! title to the active conversation's title (truncated with `...` when long). On Windows,
+//! `focused_session_id()` reads the `antigravity.exe` window title and matches it against
+//! `conversation_summaries.db`, falling back to the most-recently-written transcript when
+//! no window title matches (e.g. home screen or non-Windows).
 
 use crate::config::{antigravity_dir, Config};
 use crate::scan::{
@@ -225,22 +226,146 @@ pub fn candidates() -> Vec<(PathBuf, u64)> {
     out
 }
 
-/// The newest conversation by transcript mtime, as `(id, mtime_ms)`.
-fn newest() -> Option<(String, u64)> {
-    candidates()
+/// Read the window title of the active (or first visible) `antigravity.exe` top-level
+/// window on Windows. Prefers the foreground window when it belongs to Antigravity so
+/// switching chats updates immediately, and falls back to `EnumWindows` so focus stays
+/// accurate even when Greedout or another app is foreground.
+#[cfg(windows)]
+fn antigravity_window_title() -> Option<String> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindowTextW(hwnd: isize, buf: *mut u16, max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    }
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn QueryFullProcessImageNameW(h: isize, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
+        fn CloseHandle(h: isize) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    unsafe fn title_if_antigravity(hwnd: isize) -> Option<String> {
+        if hwnd == 0 || IsWindowVisible(hwnd) == 0 {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h == 0 {
+            return None;
+        }
+        let mut exe_buf = [0u16; 260];
+        let mut size = exe_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, exe_buf.as_mut_ptr(), &mut size);
+        CloseHandle(h);
+        if ok == 0 {
+            return None;
+        }
+        let exe_path = std::ffi::OsString::from_wide(&exe_buf[..size as usize]);
+        let exe_name = std::path::Path::new(&exe_path)
+            .file_name()?
+            .to_string_lossy()
+            .to_lowercase();
+        if exe_name != "antigravity.exe" {
+            return None;
+        }
+        let mut title_buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        if len <= 0 {
+            return None;
+        }
+        let title = std::ffi::OsString::from_wide(&title_buf[..len as usize])
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        if title.is_empty() { None } else { Some(title) }
+    }
+
+    unsafe {
+        if let Some(t) = title_if_antigravity(GetForegroundWindow()) {
+            return Some(t);
+        }
+        let mut found: Option<String> = None;
+        extern "system" fn cb(hwnd: isize, lparam: isize) -> i32 {
+            let slot = unsafe { &mut *(lparam as *mut Option<String>) };
+            if let Some(t) = unsafe { title_if_antigravity(hwnd) } {
+                *slot = Some(t);
+                return 0; // stop enumerating
+            }
+            1
+        }
+        EnumWindows(cb, (&mut found as *mut Option<String>) as isize);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+fn antigravity_window_title() -> Option<String> {
+    None
+}
+
+/// Match an Antigravity window title (exact, or prefix when truncated with `...`/`…`)
+/// against `conversation_summaries.db` titles, restricting to conversations that have a
+/// transcript and breaking ties by newest transcript mtime.
+fn match_title(
+    win_title: &str,
+    meta: &HashMap<String, Meta>,
+    mtimes: &HashMap<String, u64>,
+) -> Option<(String, u64)> {
+    let trimmed = win_title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (prefix, is_prefix) = if let Some(p) = trimmed.strip_suffix("...") {
+        (p.trim_end(), true)
+    } else if let Some(p) = trimmed.strip_suffix('…') {
+        (p.trim_end(), true)
+    } else {
+        (trimmed, false)
+    };
+    if prefix.is_empty() {
+        return None;
+    }
+    let mut best: Option<(String, u64)> = None;
+    for (id, m) in meta {
+        let Some(title) = m.title.as_deref() else { continue };
+        let Some(&ms) = mtimes.get(id) else { continue };
+        let matched = if is_prefix { title.starts_with(prefix) } else { title == prefix };
+        if !matched {
+            continue;
+        }
+        if best.as_ref().map_or(true, |(_, best_ms)| ms > *best_ms) {
+            best = Some((id.clone(), ms));
+        }
+    }
+    best
+}
+
+/// Antigravity's focused conversation, as `(id, last-turn ms)`.
+///
+/// Matches the `antigravity.exe` window title against `conversation_summaries.db` so
+/// switching chats updates focus immediately; falls back to the most-recently-written
+/// transcript when no window title matches.
+pub fn focused_session_id() -> Option<(String, u64)> {
+    let cands = candidates();
+    if let Some(win_title) = antigravity_window_title() {
+        let mtimes: HashMap<String, u64> =
+            cands.iter().map(|(p, s)| (id_from_path(p), s.saturating_mul(1000))).collect();
+        if let Some(hit) = match_title(&win_title, &meta_map(), &mtimes) {
+            return Some(hit);
+        }
+    }
+    cands
         .into_iter()
         .max_by_key(|(_, s)| *s)
         .map(|(p, s)| (id_from_path(&p), s.saturating_mul(1000)))
-}
-
-/// Antigravity's "focused" conversation, as `(id, last-turn ms)`.
-///
-/// There is no on-disk selection marker (see the module doc), so this is just the
-/// most-recently-written transcript. The caller gates on the OS foreground window
-/// (`antigravity.exe`); the timestamp is the conversation's own last-turn time, used
-/// only for the timestamp-tiebreak fallback in scan.rs.
-pub fn focused_session_id() -> Option<(String, u64)> {
-    newest()
 }
 
 // --- read-only access to conversation_summaries.db (titles + workspaces) ---
@@ -696,5 +821,22 @@ mod tests {
         assert_eq!(f.first_ts, Some(1));
         assert_eq!(f.last_ts, Some(3));
         assert!(f.cost_usd > 0.0);
+    }
+
+    #[test]
+    fn match_title_handles_exact_truncated_and_mtime_tiebreak() {
+        let mut meta = HashMap::new();
+        meta.insert("a".into(), Meta { title: Some("Check Handoff Doc".into()), folder: None });
+        meta.insert("b".into(), Meta { title: Some("LOD Game Optimization and Debug Display".into()), folder: None });
+        meta.insert("c".into(), Meta { title: Some("LOD Game Optimization and Networking".into()), folder: None });
+        let mut mtimes = HashMap::new();
+        mtimes.insert("a".into(), 1_000);
+        mtimes.insert("b".into(), 2_000);
+        mtimes.insert("c".into(), 5_000);
+
+        assert_eq!(match_title("Check Handoff Doc", &meta, &mtimes), Some(("a".into(), 1_000)));
+        assert_eq!(match_title("LOD Game Optimization and...", &meta, &mtimes), Some(("c".into(), 5_000)));
+        assert_eq!(match_title("LOD Game Optimization and Debug...", &meta, &mtimes), Some(("b".into(), 2_000)));
+        assert_eq!(match_title("Antigravity", &meta, &mtimes), None);
     }
 }

@@ -6,6 +6,12 @@ documented in the GitHub Releases notes and the `v*` git tags.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-15
+
+### Added
+- Support for Google Antigravity sessions: scans transcripts under `~/.gemini/antigravity` (or `ANTIGRAVITY_HOME`) for live context fill, token spend, history browsing, search, daily spend, and focus tracking.
+- Harness badges in search hits and the lane chooser now distinguish Antigravity and Cursor alongside Claude and Codex.
+
 ## [0.6.0] - 2026-12-04
 
 ### Added

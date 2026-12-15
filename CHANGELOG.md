@@ -6,6 +6,11 @@ documented in the GitHub Releases notes and the `v*` git tags.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-15
+
+### Fixed
+- Switching between chats in Google Antigravity now updates Greedout's focused session immediately by matching the Antigravity window title against `conversation_summaries.db`.
+
 ## [0.7.0] - 2026-12-15
 
 ### Added

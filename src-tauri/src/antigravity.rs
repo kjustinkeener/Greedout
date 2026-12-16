@@ -311,9 +311,13 @@ fn antigravity_window_title() -> Option<String> {
     None
 }
 
-/// Match an Antigravity window title (exact, or prefix when truncated with `...`/`…`)
-/// against `conversation_summaries.db` titles, restricting to conversations that have a
-/// transcript and breaking ties by newest transcript mtime.
+/// Match an Antigravity window title against `conversation_summaries.db` titles,
+/// restricting to conversations that have a transcript and breaking ties by longest
+/// matching title then newest transcript mtime.
+///
+/// Antigravity formats its window title as `<title> - <workspace> - Antigravity` (or
+/// `<title> - Antigravity`), truncating the whole string with `...` when long (e.g.
+/// `"TidyStax - Destiny-AMP - ..."` or `"Deploy New Greedout Versi..."`).
 fn match_title(
     win_title: &str,
     meta: &HashMap<String, Meta>,
@@ -323,29 +327,36 @@ fn match_title(
     if trimmed.is_empty() {
         return None;
     }
-    let (prefix, is_prefix) = if let Some(p) = trimmed.strip_suffix("...") {
+    let stripped = trimmed.strip_suffix(" - Antigravity").unwrap_or(trimmed).trim();
+    let (raw, is_truncated) = if let Some(p) = stripped.strip_suffix("...") {
         (p.trim_end(), true)
-    } else if let Some(p) = trimmed.strip_suffix('…') {
+    } else if let Some(p) = stripped.strip_suffix('…') {
         (p.trim_end(), true)
     } else {
-        (trimmed, false)
+        (stripped, false)
     };
-    if prefix.is_empty() {
+    if raw.is_empty() {
         return None;
     }
-    let mut best: Option<(String, u64)> = None;
+    let mut best: Option<(String, usize, u64)> = None;
     for (id, m) in meta {
         let Some(title) = m.title.as_deref() else { continue };
         let Some(&ms) = mtimes.get(id) else { continue };
-        let matched = if is_prefix { title.starts_with(prefix) } else { title == prefix };
+        let matched = title == raw
+            || raw.strip_prefix(title).is_some_and(|rest| rest.starts_with(" - "))
+            || (is_truncated && title.starts_with(raw));
         if !matched {
             continue;
         }
-        if best.as_ref().map_or(true, |(_, best_ms)| ms > *best_ms) {
-            best = Some((id.clone(), ms));
+        let len = title.len();
+        if best
+            .as_ref()
+            .map_or(true, |(_, best_len, best_ms)| (len, ms) > (*best_len, *best_ms))
+        {
+            best = Some((id.clone(), len, ms));
         }
     }
-    best
+    best.map(|(id, _, ms)| (id, ms))
 }
 
 /// Antigravity's focused conversation, as `(id, last-turn ms)`.
@@ -826,17 +837,20 @@ mod tests {
     #[test]
     fn match_title_handles_exact_truncated_and_mtime_tiebreak() {
         let mut meta = HashMap::new();
-        meta.insert("a".into(), Meta { title: Some("Check Handoff Doc".into()), folder: None });
-        meta.insert("b".into(), Meta { title: Some("LOD Game Optimization and Debug Display".into()), folder: None });
-        meta.insert("c".into(), Meta { title: Some("LOD Game Optimization and Networking".into()), folder: None });
+        meta.insert("a".into(), Meta { title: Some("Game".into()), folder: None });
+        meta.insert("b".into(), Meta { title: Some("TidyStax".into()), folder: None });
+        meta.insert("c".into(), Meta { title: Some("LOD Game Optimization and Debug Display".into()), folder: None });
+        meta.insert("d".into(), Meta { title: Some("LOD Game Optimization and Networking".into()), folder: None });
         let mut mtimes = HashMap::new();
         mtimes.insert("a".into(), 1_000);
         mtimes.insert("b".into(), 2_000);
-        mtimes.insert("c".into(), 5_000);
+        mtimes.insert("c".into(), 3_000);
+        mtimes.insert("d".into(), 5_000);
 
-        assert_eq!(match_title("Check Handoff Doc", &meta, &mtimes), Some(("a".into(), 1_000)));
-        assert_eq!(match_title("LOD Game Optimization and...", &meta, &mtimes), Some(("c".into(), 5_000)));
-        assert_eq!(match_title("LOD Game Optimization and Debug...", &meta, &mtimes), Some(("b".into(), 2_000)));
+        assert_eq!(match_title("Game - mmo-game - Antigravity", &meta, &mtimes), Some(("a".into(), 1_000)));
+        assert_eq!(match_title("TidyStax - Destiny-AMP - ...", &meta, &mtimes), Some(("b".into(), 2_000)));
+        assert_eq!(match_title("LOD Game Optimization and...", &meta, &mtimes), Some(("c".into(), 3_000)));
+        assert_eq!(match_title("LOD Game Optimization and Debug...", &meta, &mtimes), Some(("c".into(), 3_000)));
         assert_eq!(match_title("Antigravity", &meta, &mtimes), None);
     }
 }

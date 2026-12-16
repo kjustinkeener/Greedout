@@ -6,6 +6,11 @@ documented in the GitHub Releases notes and the `v*` git tags.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-15
+
+### Fixed
+- Match Antigravity's full `<title> - <workspace> - Antigravity` window title format (and truncated variants like `<title> - <workspace> - ...`) when tracking the active Antigravity chat.
+
 ## [0.7.1] - 2026-12-15
 
 ### Fixed

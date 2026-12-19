@@ -253,7 +253,12 @@ fn session_row(r: &rusqlite::Row) -> rusqlite::Result<SessionMeta> {
         size_bytes: len.or(ctx.map(|c| c * 4)).unwrap_or(0).max(0) as u64,
         ctx: ctx.map(|c| c as u64),
         cost_usd: r.get(8)?,
-        model: model.map(|m| scan::model_info(&m).label.to_string()).unwrap_or_default(),
+        model: model
+            .map(|m| {
+                let label = scan::model_info(&m).label;
+                if label == "?" { m } else { label.to_string() }
+            })
+            .unwrap_or_default(),
         turn_count: r.get::<_, i64>(10)?.max(0) as u64,
         has_context_usage: r.get::<_, i64>(11)? != 0,
     })

@@ -295,6 +295,23 @@ pub fn opencode_db_path() -> PathBuf {
     opencode_dir().join("opencode.db")
 }
 
+/// OpenCode's local sidecar registration file (`~/.local/state/opencode/service.json`
+/// on this machine, or `$XDG_STATE_HOME/opencode/service.json`). Holds the localhost
+/// URL and Basic-auth password the desktop service listens on.
+pub fn opencode_service_path() -> PathBuf {
+    if let Ok(base) = std::env::var("XDG_STATE_HOME") {
+        if !base.is_empty() {
+            return PathBuf::from(base).join("opencode").join("service.json");
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join(".local")
+        .join("state")
+        .join("opencode")
+        .join("service.json")
+}
+
 /// Folder name under the profile for the data dir and the install. Debug builds use their
 /// own, so running dev never reads or writes the installed app's config or cache.
 pub const DIR_NAME: &str = if cfg!(debug_assertions) { ".greedout-dev" } else { ".greedout" };

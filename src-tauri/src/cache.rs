@@ -51,7 +51,7 @@ const OPENCODE: i64 = 5;
 
 /// Bump when the tables, the parsing or the price table in `scan::model_info`
 /// change: a database from another version is dropped and rebuilt on next launch.
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 
 const TABLES: [&str; 12] = [
     "meta", "windows", "daily", "spawn_links", "chat_fts", "chat_chunks", "turns", "exchanges", "sessions",
@@ -1363,9 +1363,11 @@ fn sync_cursor(tx: &Connection) -> rusqlite::Result<usize> {
     Ok(n)
 }
 
-/// Every OpenCode session whose `time_updated` changed since it was last read. All
-/// OpenCode chats live in one shared database, so its (main or WAL) mtime gates the
-/// whole pass, and a changed session is re-read whole (like Cursor).
+/// Every root OpenCode session whose tree `time_updated` changed since it was last
+/// read. All OpenCode chats live in one shared database, so its (main or WAL) mtime
+/// gates the whole pass, and a changed session is re-read whole (like Cursor). Child
+/// sessions (background subagents) are folded into their root session's turns and
+/// spend; the root's own chat text is also written to `chat_fts` for passage search.
 fn sync_opencode(tx: &Connection) -> rusqlite::Result<usize> {
     let Some(db_ms) = crate::opencode::db_file_mtime_ms() else { return Ok(0) };
     let seen: Option<i64> = tx
@@ -1403,7 +1405,9 @@ fn sync_opencode(tx: &Connection) -> rusqlite::Result<usize> {
             .turns
             .iter()
             .flat_map(|t| {
-                let prompt = t.user.then_some(Ev::Prompt { off: None, ts: t.ts });
+                // Only the root session's own prompts open exchanges; a child
+                // subagent's task prompt/turns fold into the current exchange.
+                let prompt = (t.user && t.root_owned).then_some(Ev::Prompt { off: None, ts: t.ts });
                 let turn = (!t.user).then(|| Ev::Turn {
                     id: Some(t.id.clone()),
                     ts: t.ts,
@@ -1422,6 +1426,17 @@ fn sync_opencode(tx: &Connection) -> rusqlite::Result<usize> {
             "UPDATE sessions SET stamp = ?2, mtime = ?3, title = ?4, model = ?5, ctx = ?6 WHERE id = ?1",
             params![session, stamp, stamp, chat.title, chat.model, chat.ctx.map(|c| c as i64)],
         )?;
+        // Passage search (chat_fts) has no file to index for a synthetic-path
+        // session, so write its chat text here; clear_children already removed the
+        // previous chunk on re-read. `fts_off` is not used for synthetic rows.
+        if !chat.chat_text.is_empty() {
+            tx.execute("INSERT INTO chat_chunks (session) VALUES (?1)", [session])?;
+            let chunk = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO chat_fts (rowid, text) VALUES (?1, ?2)",
+                params![chunk, chat.chat_text],
+            )?;
+        }
         widen_span(tx, session, &evs)?;
         tx.execute("INSERT OR IGNORE INTO changed (id) VALUES (?1)", [session])?;
         n += 1;

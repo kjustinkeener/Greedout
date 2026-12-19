@@ -270,7 +270,15 @@
   }
   // Short harness label for the chooser badge (mirrors Baseline.svelte).
   const harnessLabel = (h: string): string =>
-    h === "codex" ? "Codex" : h === "cursor" ? "Cursor" : h === "antigravity" ? "Antigravity" : "Claude";
+    h === "codex"
+      ? "Codex"
+      : h === "cursor"
+        ? "Cursor"
+        : h === "antigravity"
+          ? "Antigravity"
+          : h === "opencode"
+            ? "OpenCode"
+            : "Claude";
   interface Lane {
     key: string; // full project path (unique); `project` is only the leaf label
     project: string;

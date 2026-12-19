@@ -1,8 +1,8 @@
-//! The conversation cache: every Claude Code, Codex and Cursor conversation, read
-//! once and kept in `cache.sqlite` as a hierarchy of tables, each level nested in
-//! the one above and each storing its own totals.
+//! The conversation cache: every Claude Code, Codex, Cursor, Antigravity and OpenCode
+//! conversation, read once and kept in `cache.sqlite` as a hierarchy of tables, each
+//! level nested in the one above and each storing its own totals.
 //!
-//!   harnesses    Claude Code, Codex, Cursor, Antigravity
+//!   harnesses    Claude Code, Codex, Cursor, Antigravity, OpenCode
 //!   projects     the folded groups the user sees (see `grouping`), across harnesses
 //!   directories  one working directory of one harness; sessions point at it
 //!   sessions     one transcript (or one Cursor chat); a subagent run is a session
@@ -47,10 +47,11 @@ const CLAUDE: i64 = 1;
 const CODEX: i64 = 2;
 const CURSOR: i64 = 3;
 const ANTIGRAVITY: i64 = 4;
+const OPENCODE: i64 = 5;
 
 /// Bump when the tables, the parsing or the price table in `scan::model_info`
 /// change: a database from another version is dropped and rebuilt on next launch.
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 
 const TABLES: [&str; 12] = [
     "meta", "windows", "daily", "spawn_links", "chat_fts", "chat_chunks", "turns", "exchanges", "sessions",
@@ -63,7 +64,7 @@ CREATE TABLE harnesses (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
     cost REAL NOT NULL DEFAULT 0, n_turns INTEGER NOT NULL DEFAULT 0
 );
-INSERT INTO harnesses (id, name) VALUES (1, 'claude-code'), (2, 'codex'), (3, 'cursor'), (4, 'antigravity');
+INSERT INTO harnesses (id, name) VALUES (1, 'claude-code'), (2, 'codex'), (3, 'cursor'), (4, 'antigravity'), (5, 'opencode');
 CREATE TABLE projects (
     id INTEGER PRIMARY KEY, root TEXT NOT NULL UNIQUE, label TEXT NOT NULL,
     cost REAL NOT NULL DEFAULT 0, n_turns INTEGER NOT NULL DEFAULT 0
@@ -1362,6 +1363,76 @@ fn sync_cursor(tx: &Connection) -> rusqlite::Result<usize> {
     Ok(n)
 }
 
+/// Every OpenCode session whose `time_updated` changed since it was last read. All
+/// OpenCode chats live in one shared database, so its (main or WAL) mtime gates the
+/// whole pass, and a changed session is re-read whole (like Cursor).
+fn sync_opencode(tx: &Connection) -> rusqlite::Result<usize> {
+    let Some(db_ms) = crate::opencode::db_file_mtime_ms() else { return Ok(0) };
+    let seen: Option<i64> = tx
+        .query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'opencode_db'", [], |r| r.get(0))
+        .optional()?;
+    if seen == Some(db_ms) {
+        return Ok(0);
+    }
+    let mut n = 0;
+    for (id, _mtime_secs, stamp) in crate::opencode::candidates_stamped() {
+        let row: Option<(i64, Option<i64>)> = tx
+            .query_row("SELECT id, stamp FROM sessions WHERE harness = ?1 AND key = ?2", params![OPENCODE, id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        if matches!(row, Some((_, Some(s))) if s == stamp) {
+            continue;
+        }
+        let Some(chat) = crate::opencode::cache_session(&id) else { continue };
+        let session = match row {
+            Some((sid, _)) => {
+                clear_children(tx, sid)?;
+                sid
+            }
+            None => {
+                let dir = ensure_directory(tx, OPENCODE, &chat.cwd.clone().unwrap_or_else(|| "OpenCode".to_string()))?;
+                tx.execute(
+                    "INSERT INTO sessions (harness, directory, key, sid) VALUES (?1, ?2, ?3, ?3)",
+                    params![OPENCODE, dir, id],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        let evs: Vec<Ev> = chat
+            .turns
+            .iter()
+            .flat_map(|t| {
+                let prompt = t.user.then_some(Ev::Prompt { off: None, ts: t.ts });
+                let turn = (!t.user).then(|| Ev::Turn {
+                    id: Some(t.id.clone()),
+                    ts: t.ts,
+                    cost: t.cost,
+                    model: t.model.clone(),
+                    start: None,
+                    end: None,
+                    spawns: None,
+                    bubble: Some(t.id.clone()),
+                });
+                prompt.into_iter().chain(turn)
+            })
+            .collect();
+        store(tx, session, &evs)?;
+        tx.execute(
+            "UPDATE sessions SET stamp = ?2, mtime = ?3, title = ?4, model = ?5, ctx = ?6 WHERE id = ?1",
+            params![session, stamp, stamp, chat.title, chat.model, chat.ctx.map(|c| c as i64)],
+        )?;
+        widen_span(tx, session, &evs)?;
+        tx.execute("INSERT OR IGNORE INTO changed (id) VALUES (?1)", [session])?;
+        n += 1;
+    }
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('opencode_db', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [db_ms],
+    )?;
+    Ok(n)
+}
+
 /// Files of the running sync that needed reading, and how many are stored so far.
 static FILES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static FILES_DONE: AtomicU64 = AtomicU64::new(0);
@@ -1453,6 +1524,7 @@ fn sync_sources(
     codex: &[PathBuf],
     antigravity: &[PathBuf],
     cursor: bool,
+    opencode: bool,
     ph: &mut Phases,
 ) -> rusqlite::Result<usize> {
     let watermark: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM turns", [], |r| r.get(0))?;
@@ -1468,6 +1540,10 @@ fn sync_sources(
         files += sync_cursor(&tx)?;
     }
     ph.mark("cursor");
+    if opencode {
+        files += sync_opencode(&tx)?;
+    }
+    ph.mark("opencode");
     settle(&tx, watermark, ph)?;
     tx.commit()?;
     ph.mark("commit");
@@ -1722,7 +1798,7 @@ fn sync(conn: &Connection) -> rusqlite::Result<()> {
     ph.mark("list codex");
     let antigravity: Vec<PathBuf> = crate::antigravity::candidates().into_iter().map(|(p, _)| p).collect();
     ph.mark("list antigravity");
-    let files = sync_sources(conn, &config::claude_dir().join("projects"), &codex, &antigravity, true, &mut ph)?;
+    let files = sync_sources(conn, &config::claude_dir().join("projects"), &codex, &antigravity, true, true, &mut ph)?;
     config::debug_log(
         &config::load_config(),
         &format!(
@@ -2042,7 +2118,7 @@ mod tests {
     }
 
     fn run(conn: &Connection, root: &Path) -> usize {
-        sync_sources(conn, root, &[], &[], false, &mut Phases::new()).unwrap()
+        sync_sources(conn, root, &[], &[], false, false, &mut Phases::new()).unwrap()
     }
 
     fn q<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {

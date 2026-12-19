@@ -168,6 +168,9 @@ pub fn analyze(id: &str) -> Report {
     if is_antigravity(id) {
         return analyze_antigravity(id);
     }
+    if is_opencode(id) {
+        return analyze_opencode(id);
+    }
     let Some(path) = scan::transcript_path(id) else {
         return Report::err("No transcript found for this session yet.");
     };
@@ -565,6 +568,8 @@ fn blocks_for(id: &str) -> Vec<Blk> {
         parse_blocks_cursor(id)
     } else if is_antigravity(id) {
         parse_blocks_antigravity(id)
+    } else if is_opencode(id) {
+        parse_blocks_opencode(id)
     } else {
         parse_blocks(id)
     }
@@ -582,8 +587,14 @@ fn is_antigravity(id: &str) -> bool {
         && crate::antigravity::candidates().iter().any(|(p, _)| crate::antigravity::id_from_path(p) == id)
 }
 
+/// An OpenCode session id: not a Claude transcript, but a known row in its DB.
+fn is_opencode(id: &str) -> bool {
+    scan::transcript_path(id).is_none()
+        && crate::opencode::candidates().iter().any(|(p, _)| crate::opencode::id_from_path(p) == id)
+}
+
 /// The harness that owns a session id, as the cache's harness value
-/// ("claude-code"/"codex"/"cursor"/"antigravity"). Lets the Context Explorer set its harness when it is
+/// ("claude-code"/"codex"/"cursor"/"antigravity"/"opencode"). Lets the Context Explorer set its harness when it is
 /// opened directly on a session (a gauge/Daily-Spend click), so navigating up the
 /// breadcrumb resolves the session's real project instead of defaulting to Claude.
 pub fn harness_of(id: &str) -> String {
@@ -593,6 +604,8 @@ pub fn harness_of(id: &str) -> String {
         "cursor".into()
     } else if is_antigravity(id) {
         "antigravity".into()
+    } else if is_opencode(id) {
+        "opencode".into()
     } else {
         "claude-code".into()
     }
@@ -730,6 +743,71 @@ fn analyze_antigravity(id: &str) -> Report {
         max,
         // "as of" the last block's timestamp: the meter reflects the newest billed
         // turn, so the newest bubble is the closest honest instant.
+        captured_at: blocks.last().map(|b| b.ts.clone()).unwrap_or_default(),
+        cost_rate,
+        cost_in,
+        cost_out,
+        nodes,
+    }
+}
+
+/// An OpenCode session's messages as ordered blocks: its non-empty user prompts and
+/// assistant prose (reasoning/tool parts and compaction summaries excluded), with
+/// real message timestamps.
+fn parse_blocks_opencode(id: &str) -> Vec<Blk> {
+    let mut blocks = Vec::new();
+    let mut turn: u32 = 0;
+    for (is_user, text, ts) in crate::opencode::chat_blocks(id) {
+        if is_user {
+            turn += 1;
+        }
+        let label = if is_user { "User" } else { "Agent" };
+        let ts = ts.map(crate::opencode::millis_to_iso).unwrap_or_default();
+        blocks.push(Blk { turn, label: label.into(), full: text, ts });
+    }
+    blocks
+}
+
+/// Context Explorer analysis for an OpenCode session. Like Antigravity, its billed
+/// turns carry a real context fill (the newest turn's prompt total) but no
+/// per-category breakdown, so the tree is a single estimated Messages node (chars/4)
+/// reconciled to that real total.
+fn analyze_opencode(id: &str) -> Report {
+    let Some((ctx, limit, model, _first_ms)) = crate::opencode::baseline_meter(id) else {
+        return Report::err("No OpenCode session found for this session yet.");
+    };
+    let mi = scan::model_info(model.as_deref().unwrap_or(""));
+    let cost_in = mi.price_in / 1_000_000.0;
+    let cost_out = mi.price_out / 1_000_000.0;
+    let cost_rate = mi.price_cache_read / 1_000_000.0;
+
+    let blocks = parse_blocks_opencode(id);
+    let chat_est: u64 = blocks.iter().map(|b| est_tokens(b.full.len())).sum();
+
+    let factor = match ctx {
+        Some(t) if chat_est > 0 => t as f64 / chat_est as f64,
+        _ => 1.0,
+    };
+    let scale = |t: u64| (t as f64 * factor).round() as u64;
+    let total = ctx.unwrap_or(chat_est);
+    let max = limit.unwrap_or(mi.context_max);
+
+    let mut nodes: Vec<Node> = Vec::new();
+    if chat_est > 0 {
+        nodes.push(Node::leaf(
+            "Messages",
+            scale(chat_est),
+            "messages",
+            "the conversation so far (grows over time)",
+        ));
+    }
+
+    Report {
+        ok: true,
+        message: String::new(),
+        needs_context: false,
+        total,
+        max,
         captured_at: blocks.last().map(|b| b.ts.clone()).unwrap_or_default(),
         cost_rate,
         cost_in,

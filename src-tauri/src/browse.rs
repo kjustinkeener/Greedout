@@ -9,9 +9,10 @@
 //! Sessions the index has not caught up with yet are searched straight from disk.
 
 use crate::codex;
-use crate::config::{antigravity_dir, codex_dir, cursor_dir};
+use crate::config::{antigravity_dir, codex_dir, cursor_dir, opencode_dir};
 use crate::cursor;
 use crate::antigravity;
+use crate::opencode;
 use crate::grouping;
 use crate::cache;
 use crate::scan;
@@ -290,6 +291,7 @@ fn harness_label(h: &str) -> String {
         "codex" => "Codex".to_string(),
         "cursor" => "Cursor".to_string(),
         "antigravity" => "Antigravity".to_string(),
+        "opencode" => "OpenCode".to_string(),
         other => other.to_string(),
     }
 }
@@ -729,6 +731,7 @@ pub fn run_search(app: tauri::AppHandle, query: String) {
         .unwrap_or_default();
         all_paths.extend(cursor::candidates().into_iter().map(|(p, _)| p));
         all_paths.extend(antigravity::candidates().into_iter().map(|(p, _)| p));
+        all_paths.extend(opencode::candidates().into_iter().map(|(p, _)| p));
         let paths: Vec<PathBuf> =
             all_paths.into_iter().filter(|p| !indexed.contains(p.to_string_lossy().as_ref())).collect();
         let total = paths.len() as u64;
@@ -1006,6 +1009,40 @@ fn search_one(
     terms: &[String],
     hit_groups: &HashMap<String, grouping::Group>,
 ) -> Option<SearchHit> {
+    // OpenCode: no file on disk. Read the session's chat from its shared DB by the id
+    // in the synthetic path and score its text directly (no raw-bytes pre-filter).
+    if path.starts_with(&opencode_dir()) {
+        let doc = opencode::read_chat_doc(path, "");
+        let lower = doc.text.to_lowercase();
+        let score = score_text(&lower, full, terms)?;
+        let id = opencode::id_from_path(path);
+        let title = doc
+            .title
+            .clone()
+            .or_else(|| doc.first_user.as_deref().map(short_title))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "OpenCode".to_string());
+        let snippet = make_snippet(&doc.text, &lower, full, terms);
+        let (project, project_path) = match doc.cwd.clone().filter(|c| !c.is_empty()) {
+            Some(cwd) => (scan::last_component(&cwd), cwd),
+            None => ("OpenCode".to_string(), String::new()),
+        };
+        let last_ms = doc.last_ts.as_deref().and_then(scan::iso_to_millis).unwrap_or(0);
+        let first_ms = doc.first_ts.as_deref().and_then(scan::iso_to_millis).unwrap_or(last_ms);
+        return Some(SearchHit {
+            id,
+            title,
+            project,
+            project_path,
+            size_bytes: 0,
+            mtime: last_ms,
+            first_ms,
+            last_ms,
+            score,
+            snippet,
+            harness: "opencode".into(),
+        });
+    }
     // Cursor: no file on disk. Read the composer's chat from the DB by the id in the
     // synthetic path and score its text directly (no raw-bytes pre-filter).
     if path.starts_with(&cursor_dir()) {

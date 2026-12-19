@@ -13,6 +13,7 @@ mod install;
 mod limits;
 #[cfg(windows)]
 mod mcp;
+mod opencode;
 #[cfg(windows)]
 mod screenshot;
 mod update;
@@ -248,8 +249,9 @@ fn search_first_turn(id: String, query: String) -> Option<u32> {
     baseline::search_first_turn(&id, &query)
 }
 
-/// The harness ("claude"/"codex"/"cursor") that owns a session id, so the Context
-/// Explorer opened directly on a session can navigate up to its real project.
+/// The harness ("claude-code"/"codex"/"cursor"/"antigravity"/"opencode") that owns a
+/// session id, so the Context Explorer opened directly on a session can navigate up
+/// to its real project.
 #[tauri::command]
 fn session_harness(id: String) -> String {
     baseline::harness_of(&id)

@@ -199,7 +199,7 @@
   }
   // Short harness label for a search-hit badge.
   function harnessLabel(h: string): string {
-    return h === "codex" ? "Codex" : h === "cursor" ? "Cursor" : h === "antigravity" ? "Antigravity" : "Claude";
+    return h === "codex" ? "Codex" : h === "cursor" ? "Cursor" : h === "antigravity" ? "Antigravity" : h === "opencode" ? "OpenCode" : "Claude";
   }
 
   // Escape HTML, then bold the matched query terms in a snippet. Terms mirror the

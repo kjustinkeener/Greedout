@@ -272,6 +272,29 @@ pub fn antigravity_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".gemini").join("antigravity")
 }
 
+/// `~/.local/share/opencode`: the OpenCode home. The CLI and desktop app keep every
+/// conversation in one shared SQLite DB (`opencode.db`) here (see opencode.rs).
+/// Honors OPENCODE_DATA_DIR (the exact data dir, matching CodeBurn), then
+/// XDG_DATA_HOME/opencode, then `~/.local/share/opencode`.
+pub fn opencode_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("OPENCODE_DATA_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Ok(base) = std::env::var("XDG_DATA_HOME") {
+        if !base.is_empty() {
+            return PathBuf::from(base).join("opencode");
+        }
+    }
+    dirs::home_dir().unwrap_or_default().join(".local").join("share").join("opencode")
+}
+
+/// The single global OpenCode session DB, holding all conversations.
+pub fn opencode_db_path() -> PathBuf {
+    opencode_dir().join("opencode.db")
+}
+
 /// Folder name under the profile for the data dir and the install. Debug builds use their
 /// own, so running dev never reads or writes the installed app's config or cache.
 pub const DIR_NAME: &str = if cfg!(debug_assertions) { ".greedout-dev" } else { ".greedout" };

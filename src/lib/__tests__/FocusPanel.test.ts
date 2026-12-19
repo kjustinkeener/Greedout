@@ -26,4 +26,25 @@ describe("focus panel limits", () => {
     expect(view.container.querySelector('[aria-label="7d"]')).toBe(dial);
     expect(invoke).toHaveBeenCalledTimes(1);
   });
+
+  it("shows both plan dials for an OpenCode session", async () => {
+    vi.mocked(invoke).mockClear();
+    vi.mocked(invoke).mockResolvedValueOnce("opencode");
+    const session: Session = {
+      id: "opencode-ses_1", project: "Project", projectPath: "C:/Project", projectRoot: "C:/Project",
+      subPath: "", title: "Chat", subtitle: "", ctx: 1000, target: 200000, limit: 400000,
+      model: "DeepSeek", modelVersion: "", pct: 0.005, live: true, mtime: 1, sizeBytes: 100,
+      costUsd: 1, focused: true,
+    };
+    const fiveHour = { pct: 0.03, cost: 0, budget: 0, elapsed: 0.5, resetsAt: null };
+    const weekly = { pct: 0.01, cost: 0, budget: 0, elapsed: 0.25, resetsAt: null };
+    const opencodeLimits: Limits = { fiveHour, weekly };
+    const view = render(FocusPanel, {
+      props: { session, samples: [], opencodeLimits, onRename: vi.fn(), onOpenSession: vi.fn(), onOpenProject: vi.fn() },
+    });
+    await waitFor(() => expect(view.container.querySelector('[aria-label="5h"]')).toBeTruthy());
+    expect(view.container.querySelector('[aria-label="7d"]')).toBeTruthy();
+    expect(view.container.querySelector('[aria-label="5h"]')?.textContent).toContain("3%");
+    expect(view.container.querySelector('[aria-label="7d"]')?.textContent).toContain("1%");
+  });
 });

@@ -14,6 +14,7 @@
 use crate::config;
 use crate::cache::{self, Windows, D7_MS, H5_MS};
 use crate::scan;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -99,6 +100,7 @@ fn fit_budget(pairs: &[Pair]) -> f64 {
 
 static LATEST: Mutex<Option<Limits>> = Mutex::new(None);
 static LATEST_CODEX: Mutex<Option<Limits>> = Mutex::new(None);
+static LATEST_OPENCODE: Mutex<Option<Limits>> = Mutex::new(None);
 
 pub fn latest() -> Limits {
     LATEST.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
@@ -106,6 +108,72 @@ pub fn latest() -> Limits {
 
 pub fn latest_codex() -> Limits {
     LATEST_CODEX.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
+}
+
+pub fn latest_opencode() -> Limits {
+    LATEST_OPENCODE.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
+}
+
+const OPENCODE_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// One OpenCode Go window from `/api/experimental/usage/limits`. The endpoint
+/// reports the real percentage, so no local calibration is needed.
+fn opencode_window(w: Option<&serde_json::Value>, len: i64, now: i64) -> LimitWindow {
+    let Some(w) = w else { return LimitWindow::default() };
+    let Some(raw_pct) = w.get("percent").and_then(|p| p.as_f64()).filter(|p| p.is_finite() && *p >= 0.0) else {
+        return LimitWindow::default();
+    };
+    let raw_reset = w.get("resetsAt").and_then(|r| r.as_i64());
+    // A window past its reset cannot tell us the next window's usage.
+    if raw_reset.is_some_and(|end| end <= now) {
+        return LimitWindow::default();
+    }
+    let reset = raw_reset.filter(|end| *end > 0);
+    let pct = raw_pct / 100.0;
+    let limited = w.get("limited").and_then(|l| l.as_bool()).unwrap_or(false);
+    LimitWindow {
+        pct: Some(if limited { pct.max(1.0) } else { pct }),
+        cost: 0.0,
+        budget: 0.0,
+        elapsed: reset.map(|end| ((now - (end - len)) as f64 / len as f64).clamp(0.0, 1.0)),
+        resets_at: reset,
+    }
+}
+
+/// Parse the OpenCode desktop sidecar's usage response. `data.go.rolling` is the
+/// 5-hour window and `data.go.weekly` the weekly one; the monthly window has no
+/// dial. `data` is null when not signed in, and `go` is null off the Go plan.
+fn parse_opencode_limits(body: &str, now: i64) -> Option<Limits> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let go = v.get("data")?.get("go")?;
+    if !go.is_object() {
+        return None;
+    }
+    let out = Limits {
+        five_hour: opencode_window(go.get("rolling"), H5_MS, now),
+        weekly: opencode_window(go.get("weekly"), D7_MS, now),
+    };
+    (out.five_hour.pct.is_some() || out.weekly.pct.is_some()).then_some(out)
+}
+
+fn fetch_opencode_limits(now: i64) -> Option<Limits> {
+    let raw = std::fs::read_to_string(config::opencode_service_path()).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let url = v.get("url").and_then(|u| u.as_str())?.trim_end_matches('/');
+    let password = v.get("password").and_then(|p| p.as_str())?;
+    if url.is_empty() || password.is_empty() {
+        return None;
+    }
+    let token = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
+    let agent = ureq::AgentBuilder::new().timeout(OPENCODE_TIMEOUT).build();
+    let resp = agent
+        .get(&format!("{url}/api/experimental/usage/limits"))
+        .set("Authorization", &format!("Basic {token}"))
+        .call()
+        .ok()?;
+    let mut body = String::new();
+    resp.into_reader().take(256_000).read_to_string(&mut body).ok()?;
+    parse_opencode_limits(&body, now)
 }
 
 // Codex writes account-wide snapshots on token_count events. Identify windows by
@@ -327,6 +395,21 @@ pub fn spawn(app: tauri::AppHandle) {
         let codex = codex_limits(now_ms());
         if let Ok(mut g) = LATEST_CODEX.lock() { *g = Some(codex.clone()); }
         { use tauri::Emitter; let _ = app.emit("codex-limits", &codex); }
+        let opencode = fetch_opencode_limits(now_ms()).unwrap_or_default();
+        if let Ok(mut g) = LATEST_OPENCODE.lock() { *g = Some(opencode.clone()); }
+        { use tauri::Emitter; let _ = app.emit("opencode-limits", &opencode); }
+        config::debug_log(
+            &config::load_config(),
+            &format!(
+                "limits opencode 5h pct={:?} el={:?} end={:?} | 7d pct={:?} el={:?} end={:?}",
+                opencode.five_hour.pct,
+                opencode.five_hour.elapsed,
+                opencode.five_hour.resets_at,
+                opencode.weekly.pct,
+                opencode.weekly.elapsed,
+                opencode.weekly.resets_at
+            ),
+        );
         config::debug_log(
             &config::load_config(),
             &format!(
@@ -363,6 +446,50 @@ mod tests {
         assert_eq!(expired.five_hour.pct, None);
         assert_eq!(expired.weekly.pct, Some(0.24));
         assert!(codex_reading(&line.replace("\"codex\"", "\"other\""), now).is_none());
+    }
+
+    #[test]
+    fn opencode_go_limits_read_percent_and_window_elapsed() {
+        let now = 1_800_000_000_000i64;
+        let rolling_end = now + H5_MS / 2;
+        let weekly_end = now + D7_MS / 4 * 3;
+        let monthly_end = now + 30 * 24 * 3600 * 1000;
+        let body = serde_json::json!({
+            "location": {},
+            "data": {
+                "workspace": {},
+                "go": {
+                    "rolling": {"percent": 3, "limited": false, "resetsAt": rolling_end},
+                    "weekly": {"percent": 1, "limited": false, "resetsAt": weekly_end},
+                    "monthly": {"percent": 0, "limited": false, "resetsAt": monthly_end}
+                }
+            },
+            "budgets": []
+        })
+        .to_string();
+        let limits = parse_opencode_limits(&body, now).expect("go limits");
+        assert_eq!(limits.five_hour.pct, Some(0.03));
+        assert_eq!(limits.weekly.pct, Some(0.01));
+        assert_eq!(limits.five_hour.resets_at, Some(rolling_end));
+        assert_eq!(limits.weekly.resets_at, Some(weekly_end));
+        assert!((limits.five_hour.elapsed.unwrap() - 0.5).abs() < 1e-9);
+        assert!((limits.weekly.elapsed.unwrap() - 0.25).abs() < 1e-9);
+
+        assert!(parse_opencode_limits(r#"{"data":null}"#, now).is_none());
+        assert!(parse_opencode_limits(r#"{"data":{"go":null}}"#, now).is_none());
+        let expired = serde_json::json!({
+            "data": {"go": {"rolling": {"percent": 3, "limited": false, "resetsAt": now}}}
+        })
+        .to_string();
+        assert!(parse_opencode_limits(&expired, now).is_none());
+
+        let limited = serde_json::json!({
+            "data": {"go": {"rolling": {"percent": 99, "limited": true, "resetsAt": rolling_end}}}
+        })
+        .to_string();
+        let limits = parse_opencode_limits(&limited, now).expect("limited");
+        assert_eq!(limits.five_hour.pct, Some(1.0));
+        assert_eq!(limits.weekly.pct, None);
     }
 
     const REPORT: &str = "Claude Code usage report (2026-11-01T04:37:03.116Z)\nClient: x\n\nPlan limits:\n- session-0: 25% (resets 2026-11-01T06:19:59.632633+00:00)\n- weekly_all-1: 39% (resets 2026-11-05T17:59:59.632650+00:00)\n- weekly_fable-2: 5% (resets 2026-11-05T17:59:59+00:00)\n";

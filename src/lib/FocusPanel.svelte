@@ -14,6 +14,7 @@
     samples,
     limits = null,
     codexLimits = null,
+    opencodeLimits = null,
     lastTurnMax = 1.5,
     onRename,
     onOpenSession,
@@ -27,6 +28,7 @@
     /** Plan-limit readings for the two dials under the spend figure. */
     limits?: Limits | null;
     codexLimits?: Limits | null;
+    opencodeLimits?: Limits | null;
     /** Turn cost (USD) at which the "Last:" amount is full red (Settings). */
     lastTurnMax?: number;
     onRename: () => void;
@@ -51,7 +53,13 @@
     invoke<string>("session_harness", { id }).then((h) => { if (active) harness = h; }).catch(() => {});
     return () => { active = false; };
   });
-  let shownLimits = $derived(harness === "codex" ? codexLimits : harness === "claude-code" ? limits : null);
+  let hasOpencodeLimits = $derived(opencodeLimits != null && (opencodeLimits.fiveHour.pct != null || opencodeLimits.weekly.pct != null));
+  let shownLimits = $derived(
+    harness === "codex" ? codexLimits
+      : harness === "opencode" ? (hasOpencodeLimits ? opencodeLimits : null)
+        : harness === "claude-code" ? limits
+          : null,
+  );
 
   // Single click explores; double click renames (a short timer lets the double
   // click cancel the pending single-click open).

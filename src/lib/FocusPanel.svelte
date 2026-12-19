@@ -132,7 +132,12 @@
   // Hovering a limit dial also takes over the big number: its usage share over the
   // share of its window elapsed, in the dial's own colour.
   let dialHov = $state<{ label: string; usage: number | null; window: number | null; color: string } | null>(null);
-  const pctText = (n: number | null) => (n == null ? "-" : `${Math.round(n * 100)}%`);
+  // Keep at least two significant digits: single-digit percentages get one decimal.
+  const pctText = (n: number | null) => {
+    if (n == null) return "-";
+    const pct = n * 100;
+    return pct < 10 ? `${pct.toFixed(1)}%` : `${Math.round(pct)}%`;
+  };
   // The usage share takes the inner bar's colour; the window share takes the colour
   // at the end of the outer bar.
   let dialColor = $derived.by(() => {

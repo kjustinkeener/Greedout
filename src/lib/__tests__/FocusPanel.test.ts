@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, waitFor } from "@testing-library/svelte";
 import type { Session, Limits } from "../../types";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => "codex") }));
@@ -50,5 +50,9 @@ describe("focus panel limits", () => {
     expect(view.container.querySelector('[aria-label="5h"]')?.textContent).toContain("3%");
     expect(view.container.querySelector('[aria-label="7d"]')?.textContent).toContain("1%");
     expect(view.container.querySelector('[aria-label="1mo"]')?.textContent).toContain("12%");
+    await fireEvent.mouseEnter(view.container.querySelector('[aria-label="5h"]')!);
+    const pair = view.container.querySelector(".val.pair")?.textContent ?? "";
+    expect(pair).toContain("3.0%");
+    expect(pair).toContain("50%");
   });
 });

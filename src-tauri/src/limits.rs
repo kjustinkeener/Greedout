@@ -46,6 +46,9 @@ pub struct LimitWindow {
 pub struct Limits {
     pub five_hour: LimitWindow,
     pub weekly: LimitWindow,
+    /// Third window for plans with a monthly cap (OpenCode Go); None elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly: Option<LimitWindow>,
 }
 
 /// One `/usage` reading: the real share used, and local spend over the same window
@@ -116,9 +119,58 @@ pub fn latest_opencode() -> Limits {
 
 const OPENCODE_TIMEOUT: Duration = Duration::from_millis(1200);
 
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Civil date (year, month, day) for days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 },
+        _ => 30,
+    }
+}
+
+/// Previous instant one calendar month before `end_ms`: same time of day, with
+/// the day clamped to the previous month's length. Used to infer the monthly
+/// billing window's start from its reset instant.
+fn one_month_before_ms(end_ms: i64) -> i64 {
+    let day_ms = 24 * 3600 * 1000;
+    let days = end_ms.div_euclid(day_ms);
+    let time = end_ms.rem_euclid(day_ms);
+    let (y, m, d) = civil_from_days(days);
+    let (py, pm) = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
+    let pd = d.min(days_in_month(py, pm));
+    days_from_civil(py, pm, pd) * day_ms + time
+}
+
 /// One OpenCode Go window from `/api/experimental/usage/limits`. The endpoint
-/// reports the real percentage, so no local calibration is needed.
-fn opencode_window(w: Option<&serde_json::Value>, len: i64, now: i64) -> LimitWindow {
+/// reports the real percentage, so no local calibration is needed. A `None` length
+/// marks the monthly billing window, whose span comes from stepping one calendar
+/// month back from its reset.
+fn opencode_window(w: Option<&serde_json::Value>, len: Option<i64>, now: i64) -> LimitWindow {
     let Some(w) = w else { return LimitWindow::default() };
     let Some(raw_pct) = w.get("percent").and_then(|p| p.as_f64()).filter(|p| p.is_finite() && *p >= 0.0) else {
         return LimitWindow::default();
@@ -131,29 +183,40 @@ fn opencode_window(w: Option<&serde_json::Value>, len: i64, now: i64) -> LimitWi
     let reset = raw_reset.filter(|end| *end > 0);
     let pct = raw_pct / 100.0;
     let limited = w.get("limited").and_then(|l| l.as_bool()).unwrap_or(false);
+    let elapsed = reset.map(|end| match len {
+        Some(len) => ((now - (end - len)) as f64 / len as f64).clamp(0.0, 1.0),
+        None => {
+            let start = one_month_before_ms(end);
+            let span = (end - start).max(1);
+            ((now - start) as f64 / span as f64).clamp(0.0, 1.0)
+        }
+    });
     LimitWindow {
         pct: Some(if limited { pct.max(1.0) } else { pct }),
         cost: 0.0,
         budget: 0.0,
-        elapsed: reset.map(|end| ((now - (end - len)) as f64 / len as f64).clamp(0.0, 1.0)),
+        elapsed,
         resets_at: reset,
     }
 }
 
 /// Parse the OpenCode desktop sidecar's usage response. `data.go.rolling` is the
-/// 5-hour window and `data.go.weekly` the weekly one; the monthly window has no
-/// dial. `data` is null when not signed in, and `go` is null off the Go plan.
+/// 5-hour window, `data.go.weekly` the weekly one, and `data.go.monthly` the
+/// billing-cycle one. `data` is null when not signed in, and `go` is null off the
+/// Go plan.
 fn parse_opencode_limits(body: &str, now: i64) -> Option<Limits> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let go = v.get("data")?.get("go")?;
     if !go.is_object() {
         return None;
     }
+    let monthly = opencode_window(go.get("monthly"), None, now);
     let out = Limits {
-        five_hour: opencode_window(go.get("rolling"), H5_MS, now),
-        weekly: opencode_window(go.get("weekly"), D7_MS, now),
+        five_hour: opencode_window(go.get("rolling"), Some(H5_MS), now),
+        weekly: opencode_window(go.get("weekly"), Some(D7_MS), now),
+        monthly: monthly.pct.is_some().then_some(monthly),
     };
-    (out.five_hour.pct.is_some() || out.weekly.pct.is_some()).then_some(out)
+    (out.five_hour.pct.is_some() || out.weekly.pct.is_some() || out.monthly.is_some()).then_some(out)
 }
 
 fn fetch_opencode_limits(now: i64) -> Option<Limits> {
@@ -267,6 +330,7 @@ fn estimate_from(w: &Windows, calib: &Calib, now: i64) -> Limits {
     Limits {
         five_hour: window(w.five.cost, &calib.five, w.five.end, H5_MS, now),
         weekly: window(w.seven.cost, &calib.week, w.seven.end, D7_MS, now),
+        monthly: None,
     }
 }
 
@@ -401,13 +465,16 @@ pub fn spawn(app: tauri::AppHandle) {
         config::debug_log(
             &config::load_config(),
             &format!(
-                "limits opencode 5h pct={:?} el={:?} end={:?} | 7d pct={:?} el={:?} end={:?}",
+                "limits opencode 5h pct={:?} el={:?} end={:?} | 7d pct={:?} el={:?} end={:?} | 1mo pct={:?} el={:?} end={:?}",
                 opencode.five_hour.pct,
                 opencode.five_hour.elapsed,
                 opencode.five_hour.resets_at,
                 opencode.weekly.pct,
                 opencode.weekly.elapsed,
-                opencode.weekly.resets_at
+                opencode.weekly.resets_at,
+                opencode.monthly.as_ref().and_then(|m| m.pct),
+                opencode.monthly.as_ref().and_then(|m| m.elapsed),
+                opencode.monthly.as_ref().and_then(|m| m.resets_at)
             ),
         );
         config::debug_log(
@@ -461,7 +528,7 @@ mod tests {
                 "go": {
                     "rolling": {"percent": 3, "limited": false, "resetsAt": rolling_end},
                     "weekly": {"percent": 1, "limited": false, "resetsAt": weekly_end},
-                    "monthly": {"percent": 0, "limited": false, "resetsAt": monthly_end}
+                    "monthly": {"percent": 4, "limited": false, "resetsAt": monthly_end}
                 }
             },
             "budgets": []
@@ -474,6 +541,12 @@ mod tests {
         assert_eq!(limits.weekly.resets_at, Some(weekly_end));
         assert!((limits.five_hour.elapsed.unwrap() - 0.5).abs() < 1e-9);
         assert!((limits.weekly.elapsed.unwrap() - 0.25).abs() < 1e-9);
+        let monthly = limits.monthly.expect("monthly");
+        assert_eq!(monthly.pct, Some(0.04));
+        assert_eq!(monthly.resets_at, Some(monthly_end));
+        let start = one_month_before_ms(monthly_end);
+        let want = ((now - start) as f64 / (monthly_end - start) as f64).clamp(0.0, 1.0);
+        assert!((monthly.elapsed.unwrap() - want).abs() < 1e-9);
 
         assert!(parse_opencode_limits(r#"{"data":null}"#, now).is_none());
         assert!(parse_opencode_limits(r#"{"data":{"go":null}}"#, now).is_none());
@@ -490,6 +563,28 @@ mod tests {
         let limits = parse_opencode_limits(&limited, now).expect("limited");
         assert_eq!(limits.five_hour.pct, Some(1.0));
         assert_eq!(limits.weekly.pct, None);
+        assert!(limits.monthly.is_none());
+    }
+
+    #[test]
+    fn one_month_before_steps_back_a_calendar_month() {
+        let ms = |s: &str| scan::iso_to_millis(s).unwrap();
+        assert_eq!(
+            one_month_before_ms(ms("2027-01-19T09:24:13.000Z")),
+            ms("2026-12-19T09:24:13.000Z")
+        );
+        assert_eq!(
+            one_month_before_ms(ms("2026-01-31T12:00:00.000Z")),
+            ms("2025-12-31T12:00:00.000Z")
+        );
+        assert_eq!(
+            one_month_before_ms(ms("2025-03-31T00:00:00.000Z")),
+            ms("2025-02-28T00:00:00.000Z")
+        );
+        assert_eq!(
+            one_month_before_ms(ms("2024-03-31T00:00:00.000Z")),
+            ms("2024-02-29T00:00:00.000Z")
+        );
     }
 
     const REPORT: &str = "Claude Code usage report (2026-11-01T04:37:03.116Z)\nClient: x\n\nPlan limits:\n- session-0: 25% (resets 2026-11-01T06:19:59.632633+00:00)\n- weekly_all-1: 39% (resets 2026-11-05T17:59:59.632650+00:00)\n- weekly_fable-2: 5% (resets 2026-11-05T17:59:59+00:00)\n";

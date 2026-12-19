@@ -53,7 +53,10 @@
     invoke<string>("session_harness", { id }).then((h) => { if (active) harness = h; }).catch(() => {});
     return () => { active = false; };
   });
-  let hasOpencodeLimits = $derived(opencodeLimits != null && (opencodeLimits.fiveHour.pct != null || opencodeLimits.weekly.pct != null));
+  let hasOpencodeLimits = $derived(
+    opencodeLimits != null
+      && (opencodeLimits.fiveHour.pct != null || opencodeLimits.weekly.pct != null || opencodeLimits.monthly?.pct != null),
+  );
   let shownLimits = $derived(
     harness === "codex" ? codexLimits
       : harness === "opencode" ? (hasOpencodeLimits ? opencodeLimits : null)
@@ -248,6 +251,11 @@
           <div class="dial" class:dim={dialHov && dialHov.label !== "7d"} oncontextmenu={(e) => openMenu(e)} role="presentation">
             <LimitDial label="7d" pct={shownLimits.weekly.pct} elapsed={shownLimits.weekly.elapsed} hint={t("main.limitHint")} onHover={hoverDial("7d")} />
           </div>
+          {#if shownLimits.monthly}
+            <div class="dial" class:dim={dialHov && dialHov.label !== "1mo"} oncontextmenu={(e) => openMenu(e)} role="presentation">
+              <LimitDial label="1mo" pct={shownLimits.monthly.pct} elapsed={shownLimits.monthly.elapsed} hint={t("main.limitHint")} onHover={hoverDial("1mo")} />
+            </div>
+          {/if}
         </button>
       {/if}
       {#if harness === "claude-code" && dialHov && dialHov.usage == null}

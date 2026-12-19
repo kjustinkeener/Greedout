@@ -21,13 +21,14 @@ describe("focus panel limits", () => {
     const view = render(FocusPanel, { props });
     await waitFor(() => expect(view.container.querySelector('[aria-label="7d"]')).toBeTruthy());
     expect(view.container.querySelector('[aria-label="5h"]')).toBeNull();
+    expect(view.container.querySelector('[aria-label="1mo"]')).toBeNull();
     const dial = view.container.querySelector('[aria-label="7d"]');
     await view.rerender({ ...props, session: { ...session, costUsd: 2 } });
     expect(view.container.querySelector('[aria-label="7d"]')).toBe(dial);
     expect(invoke).toHaveBeenCalledTimes(1);
   });
 
-  it("shows both plan dials for an OpenCode session", async () => {
+  it("shows all three plan dials for an OpenCode session", async () => {
     vi.mocked(invoke).mockClear();
     vi.mocked(invoke).mockResolvedValueOnce("opencode");
     const session: Session = {
@@ -38,13 +39,16 @@ describe("focus panel limits", () => {
     };
     const fiveHour = { pct: 0.03, cost: 0, budget: 0, elapsed: 0.5, resetsAt: null };
     const weekly = { pct: 0.01, cost: 0, budget: 0, elapsed: 0.25, resetsAt: null };
-    const opencodeLimits: Limits = { fiveHour, weekly };
+    const monthly = { pct: 0.12, cost: 0, budget: 0, elapsed: 0.02, resetsAt: null };
+    const opencodeLimits: Limits = { fiveHour, weekly, monthly };
     const view = render(FocusPanel, {
       props: { session, samples: [], opencodeLimits, onRename: vi.fn(), onOpenSession: vi.fn(), onOpenProject: vi.fn() },
     });
     await waitFor(() => expect(view.container.querySelector('[aria-label="5h"]')).toBeTruthy());
     expect(view.container.querySelector('[aria-label="7d"]')).toBeTruthy();
+    expect(view.container.querySelector('[aria-label="1mo"]')).toBeTruthy();
     expect(view.container.querySelector('[aria-label="5h"]')?.textContent).toContain("3%");
     expect(view.container.querySelector('[aria-label="7d"]')?.textContent).toContain("1%");
+    expect(view.container.querySelector('[aria-label="1mo"]')?.textContent).toContain("12%");
   });
 });

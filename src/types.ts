@@ -68,7 +68,7 @@ export interface SpendSummary {
   cost: number; // summed estimated USD cost for this day + project
 }
 
-// Mirror of the Rust `limits::LimitWindow`: one plan-limit window (5-hour or weekly).
+// Mirror of the Rust `limits::LimitWindow`: one plan-limit window (5-hour, weekly or monthly).
 export interface LimitWindow {
   pct: number | null; // estimated share used, 0..1+; null until calibrated from /usage
   cost: number; // USD spent inside the window
@@ -80,6 +80,7 @@ export interface LimitWindow {
 export interface Limits {
   fiveHour: LimitWindow;
   weekly: LimitWindow;
+  monthly?: LimitWindow; // OpenCode Go billing-cycle limit; absent for other harnesses
 }
 
 // What the history graph reports while a line is hovered; the focus panel swaps

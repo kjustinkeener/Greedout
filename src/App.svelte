@@ -524,14 +524,30 @@
   // the app opened), then extended live as snapshots stream in.
   let history = $state<Map<string, Sample[]>>(new Map());
   const seeded = new Set<string>();
+  const seeding = new Set<string>();
+  const seedRetry = new Map<string, { at: number; delay: number }>();
+  const SEED_RETRY_MIN_MS = 2500;
+  const SEED_RETRY_MAX_MS = 60000;
 
-  // Backfill one session's earlier curve from its transcript, once.
+  function seedFailed(id: string, now: number) {
+    const delay = Math.min(SEED_RETRY_MAX_MS, seedRetry.get(id)?.delay ?? SEED_RETRY_MIN_MS);
+    seedRetry.set(id, { at: now + delay, delay: Math.min(SEED_RETRY_MAX_MS, delay * 2) });
+  }
+
+  // Backfill one session's earlier curve from its transcript, once per stay in the
+  // poll pool. A failed or empty read (e.g. the OpenCode snapshot was mid-checkpoint)
+  // retries with backoff instead of leaving the graph on live-only points forever.
   async function seedHistory(id: string) {
-    if (seeded.has(id)) return;
-    seeded.add(id);
+    if (seeded.has(id) || seeding.has(id)) return;
+    seeding.add(id);
     try {
       const base = await invoke<Sample[]>("get_history", { id });
-      if (!base.length) return;
+      if (!base.length) {
+        seedFailed(id, Date.now());
+        return;
+      }
+      seeded.add(id);
+      seedRetry.delete(id);
       const cur = history.get(id) ?? [];
       const firstLive = cur.length ? cur[0].t : Infinity;
       const merged = [...base.filter((s) => s.t < firstLive), ...cur];
@@ -540,7 +556,9 @@
       next.set(id, merged);
       history = next;
     } catch {
-      // Transcript unreadable or gone; live samples still accumulate.
+      seedFailed(id, Date.now());
+    } finally {
+      seeding.delete(id);
     }
   }
 
@@ -548,7 +566,9 @@
     sessions = snapshot;
     const t = Date.now();
     const next = new Map<string, Sample[]>();
+    const present = new Set<string>();
     for (const s of snapshot) {
+      present.add(s.id);
       const prev = history.get(s.id) ?? [];
       const last = prev[prev.length - 1];
       // Only append when context or spend actually moved; otherwise idle polls
@@ -557,8 +577,14 @@
       const series = changed ? [...prev, { t, ctx: s.ctx, cost: s.costUsd }] : prev;
       if (series.length > MAX_SAMPLES) series.splice(0, series.length - MAX_SAMPLES);
       next.set(s.id, series); // drop series for sessions no longer present
-      if (!seeded.has(s.id)) seedHistory(s.id);
+      if (!seeded.has(s.id) && !seeding.has(s.id)) {
+        const wait = seedRetry.get(s.id);
+        if (!wait || t >= wait.at) seedHistory(s.id);
+      }
     }
+    // Leaving the pool drops the series, so re-entry needs a fresh backfill.
+    for (const id of [...seeded]) if (!present.has(id)) seeded.delete(id);
+    for (const id of [...seedRetry.keys()]) if (!present.has(id)) seedRetry.delete(id);
     history = next;
   }
 

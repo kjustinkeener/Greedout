@@ -64,6 +64,9 @@
           : null,
   );
 
+  // Codex plans do not all have a five-hour window, so its dial needs a reading.
+  let showFive = $derived(harness !== "codex" || shownLimits?.fiveHour.pct != null);
+
   // Single click explores; double click renames (a short timer lets the double
   // click cancel the pending single-click open).
   let clickTimer: ReturnType<typeof setTimeout> | undefined;
@@ -247,8 +250,8 @@
         {/if}
       </div>
       {#if shownLimits}
-        <button type="button" class="dials" class:single={harness === "codex"} bind:this={dialsEl} onclick={calibrate}>
-          {#if harness !== "codex"}
+        <button type="button" class="dials" class:single={!showFive} bind:this={dialsEl} onclick={calibrate}>
+          {#if showFive}
             <div class="dial" class:dim={dialHov && dialHov.label !== "5h"} oncontextmenu={(e) => openMenu(e)} role="presentation">
               <LimitDial label="5h" pct={shownLimits.fiveHour.pct} elapsed={shownLimits.fiveHour.elapsed} hint={t("main.limitHint")} onHover={hoverDial("5h")} />
             </div>

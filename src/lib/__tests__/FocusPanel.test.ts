@@ -16,7 +16,7 @@ describe("focus panel limits", () => {
       costUsd: 1, focused: true,
     };
     const window = { pct: 0.24, cost: 0, budget: 0, elapsed: 0.5, resetsAt: null };
-    const codexLimits: Limits = { fiveHour: window, weekly: window };
+    const codexLimits: Limits = { fiveHour: { ...window, pct: null }, weekly: window };
     const props = { session, samples: [], codexLimits, onRename: vi.fn(), onOpenSession: vi.fn(), onOpenProject: vi.fn() };
     const view = render(FocusPanel, { props });
     await waitFor(() => expect(view.container.querySelector('[aria-label="7d"]')).toBeTruthy());
@@ -26,6 +26,8 @@ describe("focus panel limits", () => {
     await view.rerender({ ...props, session: { ...session, costUsd: 2 } });
     expect(view.container.querySelector('[aria-label="7d"]')).toBe(dial);
     expect(invoke).toHaveBeenCalledTimes(1);
+    await view.rerender({ ...props, codexLimits: { fiveHour: window, weekly: window } });
+    expect(view.container.querySelector('[aria-label="5h"]')).toBeTruthy();
   });
 
   it("shows all three plan dials for an OpenCode session", async () => {

@@ -6,6 +6,9 @@ documented in the GitHub Releases notes and the `v*` git tags.
 
 ## [Unreleased]
 
+### Fixed
+- A focused Codex session shows the 5-hour dial beside the weekly one when Codex reports that window.
+
 ## [0.7.2] - 2026-12-15
 
 ### Fixed

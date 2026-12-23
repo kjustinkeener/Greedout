@@ -6,8 +6,18 @@ documented in the GitHub Releases notes and the `v*` git tags.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
+### Added
+- OpenCode sessions: live context fill, spend, history browsing, search and Context Explorer, with subagent sessions folded into their parent.
+- OpenCode Go plan usage in the limit dials: 5-hour, weekly and monthly.
+
+### Changed
+- Limit hover percentages below 10% show one decimal.
+
 ### Fixed
 - A focused Codex session shows the 5-hour dial beside the weekly one when Codex reports that window.
+- A session that returns to the live list reloads its history graph, and a failed history load is retried.
 
 ## [0.7.2] - 2026-12-15
 

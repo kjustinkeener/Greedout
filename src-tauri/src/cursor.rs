@@ -25,16 +25,16 @@
 //! The DB is copied to a temp file (with any `-wal`/`-shm`) and opened READ-ONLY, so
 //! a live, WAL-locked Cursor install is never touched or blocked.
 
+use crate::snapshot::{fingerprint_of, Fingerprint, SnapshotCache};
 use crate::config::Config;
 use crate::config::{cursor_db_path, cursor_dir};
 use crate::scan::{downsample, model_info, parse_model_version, Sample, Session};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 /// Estimated tokens for a chunk of visible text: Cursor persists no usable per-turn
 /// counts on current builds, so we approximate 4 characters per token (CodeBurn's
@@ -61,138 +61,15 @@ pub(crate) fn id_from_path(path: &Path) -> String {
 
 // --- read-only DB access over a temp copy ---
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Held across polls so the many `with_db` reads in one poll (candidates + one per
+/// composer + focus) share a SINGLE copy instead of each re-copying a potentially
+/// multi-GB DB.
+static SNAP: SnapshotCache = SnapshotCache::new("greedout-cursor", "vscdb");
 
-/// A `state.vscdb` path with a suffix appended to the file NAME (e.g. `-wal`), used
-/// to reach the WAL/shm sidecars that sit beside the main DB.
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    PathBuf::from(format!("{}{}", path.to_string_lossy(), suffix))
-}
-
-/// Copy the live `state.vscdb` (plus any `-wal`/`-shm`) to a unique temp file so we
-/// can open a stable, read-only snapshot without locking or writing the real DB
-/// (Cursor writes via WAL and may hold it open). Returns the temp DB path and any
-/// sidecar copies to clean up. `None` if Cursor isn't installed (no DB present).
-fn copy_db_to_temp() -> Option<(PathBuf, Vec<PathBuf>)> {
-    let src = cursor_db_path();
-    std::fs::metadata(&src).ok()?; // absent => Cursor not installed
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dst = std::env::temp_dir().join(format!("greedout-cursor-{}-{n}.vscdb", std::process::id()));
-    // Copy the WAL/shm sidecars BEFORE the main file: Cursor keeps a large live WAL
-    // (multi-MB) holding the freshest writes, so the newest turn's ctx/lastUpdatedAt
-    // live there, not in the main db. Copying sidecars first minimizes a torn copy
-    // (CodeBurn does the same), and opening the copy read-write below lets SQLite
-    // replay the WAL so we see the latest turn.
-    let mut extras = Vec::new();
-    for suffix in ["-wal", "-shm"] {
-        let s = sidecar(&src, suffix);
-        if s.exists() {
-            let d = sidecar(&dst, suffix);
-            if std::fs::copy(&s, &d).is_ok() {
-                extras.push(d);
-            }
-        }
-    }
-    std::fs::copy(&src, &dst).ok()?;
-    Some((dst, extras))
-}
-
-/// (mtime_ms, size) of the live DB and its `-wal`, so any change -- including a WAL
-/// write that leaves the main file's mtime untouched -- invalidates the snapshot.
-type Fingerprint = (u64, u64, u64, u64);
-
-fn file_stat(p: &Path) -> (u64, u64) {
-    std::fs::metadata(p)
-        .ok()
-        .map(|m| {
-            let ms = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            (ms, m.len())
-        })
-        .unwrap_or((0, 0))
-}
-
-fn db_fingerprint() -> Option<Fingerprint> {
-    let src = cursor_db_path();
-    std::fs::metadata(&src).ok()?; // absent => Cursor not installed
-    let (m1, s1) = file_stat(&src);
-    let (m2, s2) = file_stat(&sidecar(&src, "-wal"));
-    Some((m1, s1, m2, s2))
-}
-
-struct Snapshot {
-    path: PathBuf,
-    fp: Fingerprint,
-}
-
-/// A stable snapshot of the live DB, rebuilt only when its fingerprint changes. Held
-/// across polls so the many `with_db` reads in one poll (candidates + one per composer
-/// + focus) share a SINGLE copy instead of each re-copying a potentially multi-GB DB.
-static SNAP: Mutex<Option<Snapshot>> = Mutex::new(None);
-
-/// Path to a current read-only snapshot of the live DB, building one if the cached
-/// snapshot is missing or stale. The build copies the DB (+`-wal`/`-shm`), replays and
-/// truncates the WAL, then switches the copy out of WAL mode so subsequent reads can
-/// open it READ-ONLY (a WAL-mode file needs write access even to read). `None` if
-/// Cursor isn't installed or the copy fails.
-fn snapshot_path() -> Option<PathBuf> {
-    let fp = db_fingerprint()?;
-    let mut guard = SNAP.lock().ok()?;
-    if let Some(s) = guard.as_ref() {
-        if s.fp == fp && s.path.exists() {
-            return Some(s.path.clone());
-        }
-    }
-    // Stale or absent: build a fresh snapshot. The lock is held across the copy so a
-    // concurrent caller waits and then reuses the result rather than copying again.
-    let (tmp, extras) = copy_db_to_temp()?;
-    // Open READ-WRITE once to fold the copied WAL into the file and drop WAL mode, so
-    // every later read can open the file read-only without needing to write a -shm.
-    let built = match Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_WRITE) {
-        Ok(conn) => {
-            let _ = conn.busy_timeout(Duration::from_millis(1000));
-            let _ = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
-            let _ = conn.pragma_update(None, "journal_mode", "DELETE");
-            true
-        }
-        Err(_) => false,
-    };
-    // The RW conn is dropped; SQLite has removed the temp's own -wal/-shm, and the
-    // copies we made are folded in -- clean up any that linger.
-    for e in extras {
-        let _ = std::fs::remove_file(e);
-    }
-    if !built {
-        let _ = std::fs::remove_file(&tmp);
-        return None;
-    }
-    // Retire the previous snapshot file (best-effort: a read-only reader may still hold
-    // it briefly on Windows; a failed delete just leaks one temp until the next build).
-    if let Some(old) = guard.take() {
-        let _ = std::fs::remove_file(&old.path);
-    }
-    *guard = Some(Snapshot { path: tmp.clone(), fp });
-    Some(tmp)
-}
-
-/// Open the shared read-only snapshot, run `f`, and return its result. Best-effort:
-/// any IO/SQL failure yields `None` so every caller degrades to "no Cursor data"
-/// rather than erroring.
+/// Run `f` on the shared read-only snapshot. Best-effort: any IO/SQL failure yields
+/// `None` so every caller degrades to "no Cursor data" rather than erroring.
 fn with_db<T>(f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Option<T> {
-    let path = snapshot_path()?;
-    // The snapshot is a plain (non-WAL) copy, so a read-only open needs no write access
-    // and many such opens can share the one file concurrently.
-    match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-        Ok(conn) => {
-            let _ = conn.busy_timeout(Duration::from_millis(1000));
-            f(&conn).ok()
-        }
-        Err(_) => None,
-    }
+    SNAP.with_db(&cursor_db_path(), f)
 }
 
 /// The DB file's mtime in epoch seconds, the shared fallback recency for composers
@@ -462,7 +339,7 @@ fn workspace_folder(hash: &str) -> Option<String> {
 static WS_MAP: Mutex<Option<(Fingerprint, HashMap<String, String>)>> = Mutex::new(None);
 
 fn workspace_map() -> HashMap<String, String> {
-    let fp = db_fingerprint();
+    let fp = fingerprint_of(&cursor_db_path());
     if let (Some(fp), Ok(guard)) = (fp, WS_MAP.lock()) {
         if let Some((cached_fp, map)) = guard.as_ref() {
             if *cached_fp == fp {

@@ -29,16 +29,16 @@
 //! `conversation_summaries.db`, falling back to the most-recently-written transcript when
 //! no window title matches (e.g. home screen or non-Windows).
 
+use crate::snapshot::{fingerprint_of, Fingerprint, SnapshotCache};
 use crate::config::{antigravity_dir, Config};
 use crate::scan::{
     downsample, iso_to_millis, last_component, model_info, parse_model_version, Sample, Session,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 // --- transcript parsing ---
 
@@ -385,105 +385,11 @@ fn db_path() -> PathBuf {
     antigravity_dir().join("conversation_summaries.db")
 }
 
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    PathBuf::from(format!("{}{}", path.to_string_lossy(), suffix))
-}
-
-/// (mtime_ms, size) of the DB and its `-wal`, so a WAL-only write (which leaves the
-/// main file's mtime alone) still invalidates the snapshot.
-type Fingerprint = (u64, u64, u64, u64);
-
-fn file_stat(p: &Path) -> (u64, u64) {
-    match std::fs::metadata(p) {
-        Ok(m) => {
-            let ms = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            (ms, m.len())
-        }
-        Err(_) => (0, 0),
-    }
-}
-
-fn db_fingerprint() -> Option<Fingerprint> {
-    let src = db_path();
-    std::fs::metadata(&src).ok()?; // absent => Antigravity not installed
-    let (m1, s1) = file_stat(&src);
-    let (m2, s2) = file_stat(&sidecar(&src, "-wal"));
-    Some((m1, s1, m2, s2))
-}
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct Snapshot {
-    path: PathBuf,
-    fp: Fingerprint,
-}
-
-/// A stable snapshot of the summaries DB, rebuilt only when its fingerprint changes and
-/// shared across a whole poll (candidates + one read per conversation + focus). The
-/// copy folds the WAL in and drops WAL mode so later reads can open it READ-ONLY.
-static SNAP: Mutex<Option<Snapshot>> = Mutex::new(None);
-
-fn snapshot_path() -> Option<PathBuf> {
-    let fp = db_fingerprint()?;
-    let mut guard = SNAP.lock().ok()?;
-    if let Some(s) = guard.as_ref() {
-        if s.fp == fp && s.path.exists() {
-            return Some(s.path.clone());
-        }
-    }
-    let src = db_path();
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dst = std::env::temp_dir().join(format!("greedout-antigravity-{}-{n}.db", std::process::id()));
-    // Sidecars first: the freshest rows live in the live WAL, and copying it before the
-    // main file minimizes a torn snapshot.
-    let mut extras = Vec::new();
-    for suffix in ["-wal", "-shm"] {
-        let s = sidecar(&src, suffix);
-        if s.exists() {
-            let d = sidecar(&dst, suffix);
-            if std::fs::copy(&s, &d).is_ok() {
-                extras.push(d);
-            }
-        }
-    }
-    std::fs::copy(&src, &dst).ok()?;
-    let built = match Connection::open_with_flags(&dst, OpenFlags::SQLITE_OPEN_READ_WRITE) {
-        Ok(conn) => {
-            let _ = conn.busy_timeout(Duration::from_millis(1000));
-            let _ = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
-            let _ = conn.pragma_update(None, "journal_mode", "DELETE");
-            true
-        }
-        Err(_) => false,
-    };
-    for e in extras {
-        let _ = std::fs::remove_file(e);
-    }
-    if !built {
-        let _ = std::fs::remove_file(&dst);
-        return None;
-    }
-    if let Some(old) = guard.take() {
-        let _ = std::fs::remove_file(&old.path);
-    }
-    *guard = Some(Snapshot { path: dst.clone(), fp });
-    Some(dst)
-}
+/// Shared across a whole poll (candidates + one read per conversation + focus).
+static SNAP: SnapshotCache = SnapshotCache::new("greedout-antigravity", "db");
 
 fn with_db<T>(f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Option<T> {
-    let path = snapshot_path()?;
-    match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-        Ok(conn) => {
-            let _ = conn.busy_timeout(Duration::from_millis(1000));
-            f(&conn).ok()
-        }
-        Err(_) => None,
-    }
+    SNAP.with_db(&db_path(), f)
 }
 
 // --- conversation -> title / workspace folder ---
@@ -539,7 +445,7 @@ struct Meta {
 static META: Mutex<Option<(Fingerprint, HashMap<String, Meta>)>> = Mutex::new(None);
 
 fn meta_map() -> HashMap<String, Meta> {
-    let fp = db_fingerprint();
+    let fp = fingerprint_of(&db_path());
     if let (Some(fp), Ok(guard)) = (fp, META.lock()) {
         if let Some((cached_fp, map)) = guard.as_ref() {
             if *cached_fp == fp {

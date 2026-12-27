@@ -18,6 +18,7 @@ mod opencode;
 mod screenshot;
 mod update;
 mod scan;
+mod snapshot;
 mod stats;
 mod sysfonts;
 mod themes;
@@ -588,6 +589,8 @@ pub fn run() {
             install::launch_installed_and_exit
         ])
         .setup(|app| {
+            // Off the UI thread: a backlog of large copies takes a while to delete.
+            std::thread::spawn(snapshot::sweep_dead);
             // Installer mode: this exe is sitting in a downloads folder, not in the
             // install directory. Show a card and nothing else.
             //

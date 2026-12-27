@@ -6,6 +6,9 @@ documented in the GitHub Releases notes and the `v*` git tags.
 
 ## [Unreleased]
 
+### Fixed
+- Temp copies of the OpenCode, Cursor and Antigravity databases no longer pile up in the temp folder, and copies left by earlier runs are removed at startup.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added

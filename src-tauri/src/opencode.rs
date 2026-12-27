@@ -39,18 +39,18 @@
 //! `updated_at` is the selection time. When that state is absent we fall back to the
 //! most-recently-updated session row, mirroring Cursor's no-selection-marker path.
 
+use crate::snapshot::{sidecar, SnapshotCache};
 use crate::config::{app_dir, opencode_db_path, opencode_dir, opencode_service_path, Config};
 use crate::scan::{
     downsample, last_component, model_info, parse_model_version, token_cost, Sample, Session,
 };
 use base64::Engine as _;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -289,27 +289,6 @@ fn catalog_cost(e: &CatalogEntry, tokens: &Tokens) -> f64 {
 
 // --- read-only DB access over a temp copy ---
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    PathBuf::from(format!("{}{}", path.to_string_lossy(), suffix))
-}
-
-fn file_stat(p: &Path) -> (u64, u64) {
-    match std::fs::metadata(p) {
-        Ok(m) => {
-            let ms = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            (ms, m.len())
-        }
-        Err(_) => (0, 0),
-    }
-}
-
 fn mtime_ms(p: &Path) -> Option<i64> {
     let m = std::fs::metadata(p).ok()?;
     Some(
@@ -321,96 +300,10 @@ fn mtime_ms(p: &Path) -> Option<i64> {
     )
 }
 
-/// (mtime_ms, size) of a DB and its `-wal`, so a WAL-only write (which leaves the
-/// main file's mtime alone) still invalidates the snapshot.
-type Fingerprint = (u64, u64, u64, u64);
-
-fn fingerprint_of(src: &Path) -> Option<Fingerprint> {
-    std::fs::metadata(src).ok()?; // absent => not installed
-    let (m1, s1) = file_stat(src);
-    let (m2, s2) = file_stat(&sidecar(src, "-wal"));
-    Some((m1, s1, m2, s2))
-}
-
-/// Copy `src` (plus any `-wal`/`-shm` sidecars, sidecars first) to a unique temp
-/// file and fold the copied WAL in, dropping WAL mode so later reads can open the
-/// copy READ-ONLY. `None` when the source is absent or the copy fails.
-fn build_snapshot(src: &Path, tag: &str, ext: &str) -> Option<PathBuf> {
-    std::fs::metadata(src).ok()?;
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dst = std::env::temp_dir().join(format!("{tag}-{}-{n}.{ext}", std::process::id()));
-    let mut extras = Vec::new();
-    for suffix in ["-wal", "-shm"] {
-        let s = sidecar(src, suffix);
-        if s.exists() {
-            let d = sidecar(&dst, suffix);
-            if std::fs::copy(&s, &d).is_ok() {
-                extras.push(d);
-            }
-        }
-    }
-    if std::fs::copy(src, &dst).is_err() {
-        for e in extras {
-            let _ = std::fs::remove_file(e);
-        }
-        return None;
-    }
-    let built = match Connection::open_with_flags(&dst, OpenFlags::SQLITE_OPEN_READ_WRITE) {
-        Ok(conn) => {
-            let _ = conn.busy_timeout(Duration::from_millis(1000));
-            let _ = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
-            let _ = conn.pragma_update(None, "journal_mode", "DELETE");
-            true
-        }
-        Err(_) => false,
-    };
-    for e in extras {
-        let _ = std::fs::remove_file(e);
-    }
-    if !built {
-        let _ = std::fs::remove_file(&dst);
-        return None;
-    }
-    Some(dst)
-}
-
-struct Snapshot {
-    path: PathBuf,
-    fp: Fingerprint,
-}
-
-fn db_fingerprint() -> Option<Fingerprint> {
-    fingerprint_of(&opencode_db_path())
-}
-
-/// A stable snapshot of the live DB, rebuilt only when its fingerprint changes.
-static SNAP: Mutex<Option<Snapshot>> = Mutex::new(None);
-
-fn snapshot_path() -> Option<PathBuf> {
-    let fp = db_fingerprint()?;
-    let mut guard = SNAP.lock().ok()?;
-    if let Some(s) = guard.as_ref() {
-        if s.fp == fp && s.path.exists() {
-            return Some(s.path.clone());
-        }
-    }
-    let tmp = build_snapshot(&opencode_db_path(), "greedout-opencode", "db")?;
-    if let Some(old) = guard.take() {
-        let _ = std::fs::remove_file(&old.path);
-    }
-    *guard = Some(Snapshot { path: tmp.clone(), fp });
-    Some(tmp)
-}
+static SNAP: SnapshotCache = SnapshotCache::new("greedout-opencode", "db");
 
 fn with_db<T>(f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Option<T> {
-    let path = snapshot_path()?;
-    match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-        Ok(conn) => {
-            let _ = conn.busy_timeout(Duration::from_millis(1000));
-            f(&conn).ok()
-        }
-        Err(_) => None,
-    }
+    SNAP.with_db(&opencode_db_path(), f)
 }
 
 /// The DB's mtime in epoch ms: the max of the main file and its `-wal`, since a
@@ -998,39 +891,13 @@ fn desktop_state_path() -> Option<PathBuf> {
     others.into_iter().next()
 }
 
-static DESKTOP_SNAP: Mutex<Option<Snapshot>> = Mutex::new(None);
+static DESKTOP_SNAP: SnapshotCache = SnapshotCache::new("greedout-opencode-state", "sqlite");
 
 /// Read the desktop renderer-state DB through its own cached temp snapshot (it is
 /// also WAL and held open by the app, so a direct read-only open blocks on the live
-/// writer's lock; the snapshot is rebuilt only when the state DB's fingerprint moves).
+/// writer's lock).
 fn desktop_with_db<T>(f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Option<T> {
-    let src = desktop_state_path()?;
-    let fp = fingerprint_of(&src)?;
-    let path = {
-        let mut guard = DESKTOP_SNAP.lock().ok()?;
-        let cached = match guard.as_ref() {
-            Some(s) if s.fp == fp && s.path.exists() => Some(s.path.clone()),
-            _ => None,
-        };
-        match cached {
-            Some(p) => p,
-            None => {
-                let tmp = build_snapshot(&src, "greedout-opencode-state", "sqlite")?;
-                if let Some(old) = guard.take() {
-                    let _ = std::fs::remove_file(&old.path);
-                }
-                *guard = Some(Snapshot { path: tmp.clone(), fp });
-                tmp
-            }
-        }
-    };
-    match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-        Ok(conn) => {
-            let _ = conn.busy_timeout(Duration::from_millis(1000));
-            f(&conn).ok()
-        }
-        Err(_) => None,
-    }
+    DESKTOP_SNAP.with_db(&desktop_state_path()?, f)
 }
 
 /// Extract the session id from a persisted `lastActiveUrl` value, e.g.
